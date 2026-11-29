@@ -1,185 +1,117 @@
-[IMPORTANT]
-> ** Commit [ad401a8](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/ad401a86f15a7064d5cd914d1c4886cb9dc73c9b) should help stabilize distributed training on Windows. If you're still facing issues and previous fixes did not help, try setting GLOO_SOCKET_IFNAME to different networking devices**
-
 # Anima Standalone Trainer
 
-The independent Android dataset editor design is documented in [Caption Pocket](docs/designs/android-dataset-editor.md).
+本项目脱胎自 [gazingstars123/Anima-Standalone-Trainer](https://github.com/gazingstars123/Anima-Standalone-Trainer)。在上游 Anima 训练器的基础上，本项目扩展了适配器与底模支持，并加入了环境管理、训练任务队列和客户交付门户。
 
-The dataset page supports folder/image/TXT uploads, automatic ZIP/7z extraction, and image-caption previews. LAN access now requires a shared access code; manage codes and directory grants from localhost Settings. See [dataset import and LAN access guide](training-ui/DATASETS.md).
+在 Windows 或 Linux 上用浏览器管理图像模型训练。训练师在 Training Studio 中选择底模、整理图片与标注、配置适配器，然后按提示词对比不同轮次的样例。选定要交付的权重后，可以给客户生成只读链接。GPU 训练和文件读写都在运行服务的主机上完成。
 
-The **Training Outputs / 训练产出** tab previews and downloads saved epoch/step model files and training sample images. See [training outputs guide](training-ui/ARTIFACTS.md).
+![当前样例页，按提示词分组对比三个训练轮次](docs/screenshots/samples.png)
 
-MOSS-Image Base/SFT LoRA, LoHa and LoKr training, resume, training previews and independent generation are available through an isolated, pinned sd-scripts backend. Select **MOSS-Image** when creating a job. See [MOSS setup and usage](docs/MOSS_IMAGE.md).
+*样例页使用演示任务截图。每组固定一个提示词，缩略图左下角的 E01、E02、E03 表示训练轮次。*
 
-Krea 2 LoRA and LoKR training are available through a separately pinned Musubi Tuner backend and environment. Select **Krea 2** when creating a UI job, then choose LoRA or LoKR. See [Krea 2 setup, supported features, and limitations](docs/KREA2.md).
+## 第一次运行
 
-A lightweight, decoupled training environment for circlestone-labs' Anima model, with LoRA, LoHa, LoKr, DoRA, and DoKr adapter training support. Windows and Linux support. Built upon the [original Anima Standalone Trainer](https://github.com/gazingstars123/Anima-Standalone-Trainer) and [sd-scripts](https://github.com/kohya-ss/sd-scripts).
+准备 Git、Node.js（推荐 24）和可运行 venv、pip 的 Python 3.10–3.13。首次安装需要联网，安装器会通过 uv 定位或下载 Python 3.12。训练主机还需要与所选 PyTorch CUDA 构建兼容的 NVIDIA 驱动，以及对应底模的权重。
 
-<img width="2554" height="1234" alt="image" src="https://github.com/user-attachments/assets/cb5ff930-ce8c-49d6-a77a-3da393fe719d" />
-
-## Differences from the Original Repository
-
-This fork contains the original repository through commit [`8cc2c08`](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/8cc2c08ad8e8ba8e3b9a8c99ab64872dc200a4ae), plus the extensions below. The comparison was last reviewed against upstream `main` at [`79c30b3`](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/79c30b349503296c207e54a26b3d74b8d5a64747) on 2026-07-25.
-
-| Area | This fork | Original repository |
-| --- | --- | --- |
-| Anima LoRA training | Supported | Supported |
-| Anima LoHa / LoKr | Training, checkpoint reload, and sd-scripts/ComfyUI conversion | Not available |
-| Anima DoRA v1 | Single-GPU training with ComfyUI-compatible `dora_scale` weights | Not available |
-| Anima DoKr | Single-GPU LoKr weight-decomposition training with ComfyUI-compatible `dora_scale` weights | Not available |
-| Per-epoch dataset subsampling | `epoch_sample_rate` with deterministic epoch-based resampling | Not available |
-| Muon full-finetune optimizer | Not included | Experimental support through a separate training script |
-| DiT checkpoint prefixes | Handles the original `net.` prefix | Also handles `model.diffusion_model.` |
-| WSL GPU monitoring | Uses the existing `nvidia-smi` path | Can fall back to Windows host `nvidia-smi.exe` |
-
-### Features added in this fork
-
-- **LoHa and LoKr for Anima:** select `networks.loha` or `networks.lokr` in the Web UI or training configuration. Dedicated controls are provided for LoKr full-matrix mode, factor, modulation dimension, rank/module dropout, and Tucker decomposition. Enable **Full Matrix** or pass `full_matrix=true` to train complete LoKr matrices directly; rank does not affect the matrix structure in this mode. Advanced module selection, per-module dimensions and learning rates, LoRA+, checkpoint structure validation, and LoKr factor recovery are also supported. See [Anima_lora_configs.toml](./Anima_lora_configs.toml).
-- **DoRA v1 for Anima LoRA:** enable **Use DoRA** in the Web UI or pass `use_dora=true`. Saved safetensors use ComfyUI-compatible `dora_scale` keys. Enable **Save DoRA Scale in FP32** or pass `dora_scale_fp32=true` to keep `dora_scale` and `alpha` in FP32 while saving the LoRA up/down weights at the global save precision. A conversion utility for checkpoints created before the compatible export fix is available at [networks/convert_anima_dora_to_comfy.py](./networks/convert_anima_dora_to_comfy.py).
-- **DoKr for Anima LoKr:** select `networks.lokr` and enable **Use DoKr**, or pass `use_dora=true`. DoKr retains the LoKr tensors and adds a per-output-channel `dora_scale`. Safetensors are exported in the same ComfyUI-compatible scale convention as Anima DoRA; `dora_scale_fp32=true` keeps the magnitude and alpha tensors in FP32.
-- **Per-epoch dataset subsampling:** set `epoch_sample_rate` from `0.0` to `1.0` on a dataset subset. The active images and buckets are rebuilt deterministically for each epoch, including with persistent DataLoader workers. See [training-ui/templates/dataset_template.toml](./training-ui/templates/dataset_template.toml).
-- **Safer adapter and UI behavior:** incompatible or partially loaded checkpoints now fail explicitly; LoKr reload/merge and fp16 AdaLN paths are hardened; ComfyUI AdaLN key conversion is corrected; and training/sample launch is blocked when UI autosave fails.
-- **Localized training logs:** trainer-owned logs support Simplified Chinese, English, and Japanese. Simplified Chinese is the default.
-
-### Current limitations
-
-- LoHa and LoKr do not support TP/SP training, and the bundled `anima_gen.py` does not yet generate with LoHa/LoKr checkpoints.
-- DoRA v1 and DoKr support ordinary Linear layers on a single GPU only. TP/SP and max-norm regularization are not supported.
-- The following later upstream changes are intentionally not included yet:
-  - Experimental Muon optimizer support ([`1eeb4b2`](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/1eeb4b264a50ea32cd157fb4fbe802c5dbeda35f)).
-  - Loading DiT checkpoints with the `model.diffusion_model.` prefix ([`426147f`](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/426147f185dde6df52d33d9cc080ac53438ffdd2)).
-  - WSL GPU monitoring through Windows host `nvidia-smi.exe` ([`79c30b3`](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/79c30b349503296c207e54a26b3d74b8d5a64747)).
-
-
-## Prerequisites
-
-- **Python 3.10+** (Python 3.12 recommended)
-- **Node.js 20.19+ or 22.12+** (Node 24 recommended for the Web UI)
-- **CUDA fitting your system** (CUDA 12.7+ recommended)
-
-## Installation
-
-### 1. Clone the repository
-```bash
+```sh
 git clone https://github.com/cpuopt/Anima-Standalone-Trainer.git
 cd Anima-Standalone-Trainer
 ```
 
-### 2. Set up the environment
+**Windows · PowerShell**
 
-Run the provided setup script for your operating system:
-
-**Windows:**
 ```powershell
 .\setup_env.bat
-```
-
-**Linux:**
-```bash
-./setup_env.sh
-```
-
-*This prepares a lightweight Python 3.12 control environment (uv 0.12.18) and builds the Node.js Web UI. Install/check the three isolated model environments from Global Settings → Environment Management. No model environment is required to launch the UI.*
-
-### Isolated Python environments (Windows / Linux)
-
-See [Environment management](docs/environment-management.md) for live installation logs, shared uv caching, migration, rollback, and authenticated local and remote API access. Managed installations use final generation paths under `.runtime/environments`; the legacy directories below remain lookup fallbacks until migrated.
-
-| Models | Default directory | Windows installer | Linux installer |
-| --- | --- | --- | --- |
-| Anima / Lumina (shared) | `venv-anima-lumina` | `setup_anima_lumina.bat` | `bash setup_anima_lumina.sh` |
-| Krea 2 | `venv-krea2` | `setup_krea2.bat` | `bash setup_krea2.sh` |
-| MOSS-Image | `venv-moss` | `setup_moss.bat` | `bash setup_moss.sh` |
-
-The UI itself uses Node.js. The `main_venv_path` control environment contains uv, not model training libraries. All four managed environments use Python 3.12.
-Set `anima_lumina_venv_path`, `krea2_venv_path`, or `moss_venv_path` in Global Settings to override the corresponding directory. Empty model paths use the legacy defaults above; successful UI/CLI installs automatically save the new managed path.
-An explicit legacy `venv_path` remains a fallback for Anima/Lumina only; new installs no longer create or select the root `venv` by default.
-Do not simply rename a virtual environment: its activation scripts and console launchers can contain absolute paths. Recreate it with the installer instead. Keep the original until validation succeeds.
-
-The managed Anima/Lumina environment pins PyTorch 2.7.0 and Torchvision 0.22.0
-with CUDA 12.8. Krea 2 and MOSS use their own locked dependencies; do not install
-model dependencies into the lightweight control environment.
-
-## Launching the UI
-
-To start the training server and open the web interface:
-
-**Windows:**
-```cmd
 .\training-ui\start_training_ui_anima.bat
 ```
 
-**Linux:**
-```bash
-./training-ui/start_linux.sh
-```
-Once launched, open your browser to: `http://localhost:3000`
-
-The training interface uses Vue 3.5.44, TypeScript, Pinia and shadcn-vue. `npm start` installs locked frontend build dependencies when needed and rebuilds changed sources. Production serves the UI at `/ui/` on the Express port. See the [Vue frontend guide](docs/VUE_FRONTEND.md) for development, build and test commands.
-
-TensorBoard is embedded through the Web UI's same-origin `/tensorboard/…/` proxy. On cloud hosts, use the Web UI's domain and expose only its port; TensorBoard's internal port does not need to be published. This applies to both Anima and Krea 2 jobs.
-
-## Training Log Language
-
-Training logs default to Simplified Chinese. In the Web UI, open **Global Settings → Application → Training Log Language** to select:
-
-- `zh_CN` — Simplified Chinese (default)
-- `en` — English
-- `ja` — Japanese
-
-For command-line training, use `--console_log_language`, or set the `ANIMA_LOG_LANGUAGE` environment variable:
+**Linux**
 
 ```bash
-python anima_train_network.py --console_log_language en --config_file="./config.toml"
+bash setup_env.sh
+bash training-ui/start_linux.sh
 ```
 
-Messages emitted by PyTorch, Accelerate, Transformers, and other third-party libraries are not translated by this project and may remain in English.
+1. 打开启动器打印的地址。训练端首选端口为 `3000`，首页会进入 `/ui/`。首次访问时设置本次服务进程的密码，重启服务后需重新设置。
+2. 在 **全局设置 → 环境管理** 安装所需的模型环境并运行检测。随后在全局设置填写底模、文本编码器和 VAE 的路径并保存。模型权重需单独准备。
+3. 点击 **新建**，选择架构并命名任务。在 **数据集** 中绑定服务器目录或导入图片与同名说明文件；在 **网络** 中选择适配器，在 **训练** 中设置学习率、轮次和保存间隔。
+4. 在 **提示词与生成** 中设置固定提示词、种子和采样间隔，保存并开始训练。用 **控制台** 看进度，在 **样例** 中比较轮次，再到 **训练产出** 检查对应权重。
 
-## First Time Setup
+## 架构总览
 
-After launching the UI for the first time, you'll need to configure your model paths:
-
-1. Click the ** Global Settings** (gear icon) in the bottom-left corner
-2. Set the following paths:
-   - **DiT Model Path** — Path to your Anima DiT safetensors file (e.g. `C:\model\anima.safetensors`)
-   - **VAE Path** — Path to the VAE model (e.g. `C:\model\qwen_image_vae.safetensors`)  
-   - **TE Path** — Path to the CLIP text encoder (e.g. `C:\model\text_encoders\qwen_3_06b_base.safetensors`)
-   - **Anima / Lumina Python Environment** - Dedicated environment path (default `venv-anima-lumina`); an existing compatible environment can be selected explicitly.
-3. Click **Save**
-
-These paths are saved globally and shared across all training jobs.
-
-## Release
-
-**v2.0.0. Linux support, Multi-GPU inference**
-
-**v1.1.0. Improving caching and others I/O performance.**
-
-## Multi-GPU
-
-Tested on torch2.7+cu128 and torch2.10+cu130 with [this fix](https://github.com/pytorch/pytorch/pull/175316) applied on Windows when encountered **libuv** error.
-
-Seems to works best with torch<=2.3 and cuda <= 12.4 without directly applying the fix.
-
-\**NEW\**
-
-Adding support for multi-gpu inference
-
-<img width="1052" height="848" alt="image" src="https://github.com/user-attachments/assets/54192c8f-1501-4a38-b745-3b26499aca5f" />
-
-
-## Update
-
-To update, simply run this command
-
-```cmd
-git pull
+```mermaid
+flowchart TD
+    UI["训练师 · Vue 3 / Pinia"] --> API["Express · 任务、队列与进程"]
+    API --> ENV["环境管理器 · uv 与依赖锁"]
+    API --> JOB["任务目录 · 配置、数据集引用、提示词"]
+    JOB --> N["Anima / Lumina · 仓内训练脚本"]
+    JOB --> K["Krea 2 · Musubi Tuner"]
+    JOB --> M["MOSS-Image · sd-scripts"]
+    ENV -.提供解释器.-> N
+    ENV -.提供解释器.-> K
+    ENV -.提供解释器.-> M
+    N --> OUT["任务产出 · 权重、样例与日志"]
+    K --> OUT
+    M --> OUT
+    OUT --> REVIEW["训练师 · 对比样例、选择权重"]
+    REVIEW --> PORTAL["客户交付 · 每个链接的素材与权限"]
+    PORTAL --> CLIENT["客户 · 预览与授权下载"]
 ```
 
-## Misc
+Express 根据任务架构选择解释器和启动脚本，训练日志、队列状态与硬件指标通过 WebSocket 返回界面。TensorBoard 通过训练端的同源代理展示。架构注册表列出了各底模的脚本、权重字段和默认参数。[架构注册表](training-ui/architectures.json) · [服务入口](training-ui/server.js) · [前端开发指南](docs/VUE_FRONTEND.md)
 
-Some features and settings from sd-scripts may not be available or working properly at the momment.
+### 环境管理
 
-Built and tested on Windows 11, RTX 5080 + RTX 3090, 96GB DDR5, Python 3.12.1, CUDA 13.1, Pytorch 2.10 
+首次运行 `setup_env` 会构建 Web UI 并准备含 uv 的轻量控制环境；此时即可打开训练端。模型依赖按需安装，同一台主机可同时保留以下三套训练环境。
 
+| 环境 | 用途 | 依赖与 CUDA 配置 |
+| --- | --- | --- |
+| `main` | 安装、检查和切换模型环境 | Python 3.12、uv 0.12.18 |
+| `anima-lumina` | 两种原生训练脚本共用解释器 | PyTorch 2.7.0、Accelerate 1.6、Transformers 4.54、Diffusers 0.32，cu128 |
+| `krea2` | 运行仓内固定版本的 Musubi Tuner | Accelerate 1.15、Diffusers 0.40；有 cu124、cu128、cu130、cu132 锁文件 |
+| `moss` | 运行仓内固定版本的 sd-scripts | PyTorch 2.7.1、Transformers 5.17、Diffusers 0.40，cu128 |
 
+托管安装会在 `.runtime/environments/<环境>/<代次>/` 新建环境，复用 uv 下载缓存。检测通过后，管理器把解释器所在环境的路径写入 `training-ui/global_config.toml`。回退时可从 `.runtime/environment-state.json` 找回上一代路径，切回后重新检测。命令行也可用 `setup_anima_lumina`、`setup_krea2`、`setup_moss` 的 `.bat` 或 `.sh` 入口。[依赖锁文件](requirements/) · [安装、诊断与回退](docs/environment-management.md)
+
+### 各底模如何训练 LoRA
+
+| 底模与权重组件 | 训练实现 | 适配器与适用范围 |
+| --- | --- | --- |
+| **Anima** · DiT、Qwen3、Qwen-Image VAE | [anima_train_network.py](anima_train_network.py) 复用仓内训练循环，加载 `networks.lora_anima`、`networks.loha` 或 `networks.lokr` | LoRA、LoHa、LoKr；普通 Linear 层在单卡上可启用 DoRA 或 DoKr。LoHa/LoKr 不支持 TP/SP，内置独立出图脚本也不支持这两类权重。另有全量微调入口。 |
+| **Lumina** · DiT、Gemma 2、Lumina VAE | [lumina_train_network.py](lumina_train_network.py) 使用同一套 Python 依赖，加载独立的 [lora_lumina](networks/lora_lumina.py) | LoRA。架构支持合一权重路径；独立生成走 `lumina_gen.py`。 |
+| **Krea 2** · RAW、Qwen3-VL-4B、Qwen-Image VAE | [Krea 后端](training-ui/lib/krea2-backend.js) 调用仓内 Musubi Tuner 0.3.6，先缓存图像潜变量和文本编码，再训练 | 单卡 DiT LoRA / LoKR，使用 `musubi_tuner.networks.lora_krea2` 或 `musubi_tuner.networks.lokr`。训练和训练预览使用 RAW，独立生成可选 Turbo。 |
+| **MOSS-Image** · Base 或 SFT、Qwen3.5-9B、FLUX.2 VAE | [MOSS 后端](training-ui/lib/moss-backend.js) 调用仓内 sd-scripts 0.12.2；适配器由该后端的 `networks.lora_generic`、`networks.loha`、`networks.lokr` 实现 | 单张支持 BF16 的 NVIDIA GPU，训练 DiT、冻结文本编码器。三类适配器都接入训练内采样、恢复和独立生成。 |
+
+Krea 2 和 MOSS 使用仓库固定的上游源码及本地补丁。准备模型时按各自指南选择单文件或分片，并核对已有验证范围。[Krea 2 模型下载](docs/KREA2_MODEL_DOWNLOAD.md) · [Krea 2 功能与验证](docs/KREA2.md) · [MOSS 配置](docs/MOSS_IMAGE.md) · [MOSS 验证记录](docs/MOSS_IMAGE_VALIDATION.md)
+
+### 一个训练项目保存什么
+
+Training Studio 用**任务（job）**组织一次训练配置及其产出。同一主机上的任务共享环境和底模路径，可以引用同一份图片，但分别保存训练参数、提示词和输出。排队启动多个任务时，可在侧栏查看训练队列。
+
+| 范围 | 保存位置 | 用途 |
+| --- | --- | --- |
+| 主机设置 | `training-ui/global_config.toml` | 环境和模型路径，可供多个任务复用 |
+| 任务输入 | `training-ui/jobs/<任务名>/` 下的 `config.toml`、`dataset.toml`、`sample_prompts.txt` | 定义底模架构、网络和优化参数、数据子集，以及评估用提示词 |
+| 图片与标注 | 导入文件存入 `training-ui/datasets/`；直接绑定的目录保留在原位置 | 子集配置引用图片目录，可导入文件夹、ZIP 或 7z。Krea 2 和 MOSS 的每张图片都需要同名 caption 文件，允许空文件 |
+| 训练输出 | 任务内的 `output/`、`output/sample/`、`samples/` | 分别保存模型权重、训练中采样、独立生成图片。启用状态保存后，可用 `*-state` 目录恢复优化器和训练进度 |
+
+若要逐轮选模，将保存间隔设为每个 epoch，并检查旧权重保留数量。选用已有适配器权重会初始化网络参数；需要续接一次中断的训练时，选择对应的训练状态目录。下载大型权重前，以控制台的保存完成日志为准。[数据集导入与访问](training-ui/DATASETS.md) · [训练产出与文件预览](training-ui/ARTIFACTS.md)
+
+![训练控制台同时显示设备显存、训练日志和最近关键节点](docs/screenshots/console.png)
+
+*控制台使用演示日志和硬件指标截图。左侧查看资源占用，右侧可筛选警告或错误，定位训练停在哪一步。*
+
+### 从训练产出到客户交付
+
+**训练产出**面向训练师，可按任务检查已保存的 checkpoint、Safetensors 元数据和样例。**客户交付**为同一任务建立面向不同客户的只读页面，每条链接单独控制展示内容和下载权限。
+
+1. 在任务的 **客户交付** 页创建客户记录，填写标题和说明。从任务样例中挑图或上传精选图，按组和轮次组织，供客户先看效果。
+2. 确定交付版本后，按客户开启参数查看、数据集下载或 LoRA 下载权限。开放 LoRA 下载时还要勾选具体权重文件，可以只交付选中的轮次。
+3. 启动门户服务，复制该客户的 `/p/<token>` 链接。门户首选端口为 `3100`，分享时以界面显示的实际端口和客户可访问的主机地址为准。关闭客户记录即可使该链接失效。
+
+训练端密码用于操作工作台；客户通过专属链接访问独立的门户服务。门户配置和精选素材保存在 `training-ui/client-portal-data/`，授权权重仍从任务输出读取。备份已交付项目时应同时保留门户数据、任务输出，以及仍开放下载的数据集。[交付配置与权限](training-ui/lib/client-portal-store.js) · [只读门户服务](training-ui/client-portal-server.js)
+
+## 项目来源
+
+本仓库保留了原始 Anima 训练器的提交历史，包括上游提交 [`8cc2c08`](https://github.com/gazingstars123/Anima-Standalone-Trainer/commit/8cc2c08ad8e8ba8e3b9a8c99ab64872dc200a4ae)。原生训练代码也沿用了 [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) 的实现。
+
+Krea 2 使用 Musubi Tuner，MOSS-Image 使用独立引入的 sd-scripts。两个后端的固定提交、本地补丁和许可说明分别记录在版本清单中。[Musubi 版本清单](vendor/MUSUBI_VERSION.json) · [sd-scripts 版本清单](vendor/SD_SCRIPTS_VERSION.json) · [项目许可证](LICENSE.md)
