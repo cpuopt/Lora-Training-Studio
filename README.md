@@ -1,4 +1,4 @@
-# Anima Standalone Trainer
+# LoRA Training Studio
 
 本项目脱胎自 [gazingstars123/Anima-Standalone-Trainer](https://github.com/gazingstars123/Anima-Standalone-Trainer)。在上游 Anima 训练器的基础上，本项目扩展了适配器与底模支持，并加入了环境管理、训练任务队列和客户交付门户。
 
@@ -13,8 +13,8 @@
 准备 Git、Node.js（推荐 24）和可运行 venv、pip 的 Python 3.10–3.13。首次安装需要联网，安装器会通过 uv 定位或下载 Python 3.12。训练主机还需要与所选 PyTorch CUDA 构建兼容的 NVIDIA 驱动，以及对应底模的权重。
 
 ```sh
-git clone https://github.com/cpuopt/Anima-Standalone-Trainer.git
-cd Anima-Standalone-Trainer
+git clone https://github.com/cpuopt/Lora-Training-Studio.git
+cd Lora-Training-Studio
 ```
 
 **Windows · PowerShell**
