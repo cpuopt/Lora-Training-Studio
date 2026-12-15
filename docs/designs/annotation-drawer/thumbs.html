@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Annotation Drawer · 三方向对比预览</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; background:#0d1117; color:#e6edf3; font-family:Inter,"Segoe UI","Microsoft YaHei",sans-serif; }
+  header { max-width:1480px; margin:0 auto 20px; display:flex; align-items:baseline; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+  h1 { font-size:20px; margin:0; }
+  p { margin:0; color:#8b949e; font-size:13px; }
+  .grid { max-width:1480px; margin:0 auto; display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:18px; }
+  .card { border:1px solid #30363d; border-radius:10px; background:#161b22; overflow:hidden; display:flex; flex-direction:column; }
+  .card-head { padding:12px 14px; border-bottom:1px solid #30363d; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .card-head h2 { font-size:14px; margin:0; }
+  .card-head a { font-size:12px; color:#58a6ff; text-decoration:none; padding:4px 10px; border:1px solid #30363d; border-radius:6px; }
+  .card-head a:hover { background:#21262d; }
+  .frame-wrap { position:relative; width:100%; height:560px; overflow:hidden; background:#10151f; }
+  iframe { width:1440px; height:900px; border:0; transform:scale(0.32); transform-origin:top left; pointer-events:none; }
+  .card-foot { padding:10px 14px; font-size:12px; color:#8b949e; border-top:1px solid #30363d; line-height:1.5; }
+  @media (max-width:1100px) { .grid { grid-template-columns:1fr; } .frame-wrap { height:420px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>数据集打标右侧抽屉 · 三方向对比预览</h1>
+  <p>点击各卡片右上角「独立打开」可交互体验 Switch、滑块、步进器与分段进度条模拟。</p>
+</header>
+<div class="grid">
+  <article class="card">
+    <div class="card-head">
+      <h2>方向 1 · 单列分组 + 顶部管线进度</h2>
+      <a href="dir-1.html" target="_blank">独立打开 ↗</a>
+    </div>
+    <div class="frame-wrap"><iframe src="dir-1.html" title="方向 1"></iframe></div>
+    <div class="card-foot">560px 右侧抽屉。配置与双段比例进度条同屏可见，顶部进度卡常驻，下方用 1px 细线分组，底部固定「包含子目录」与主按钮。</div>
+  </article>
+  <article class="card">
+    <div class="card-head">
+      <h2>方向 2 · 已选定·合并版（折叠卡片 + 完整 VLM + KPI 槽位）</h2>
+      <a href="dir-2.html" target="_blank">独立打开 ↗</a>
+    </div>
+    <div class="frame-wrap"><iframe src="dir-2.html" title="方向 2"></iframe></div>
+    <div class="card-foot">已选定·合并版：620px 右侧抽屉，保留方向 2 折叠摘要卡片与双轨进度条，补齐方向 1 的完整 VLM 配置与方向 3 的三格 KPI 及 VLM 并发槽位灯。</div>
+  </article>
+  <article class="card">
+    <div class="card-head">
+      <h2>方向 3 · 双标签工作台（配置 / 运行）</h2>
+      <a href="dir-3.html" target="_blank">独立打开 ↗</a>
+    </div>
+    <div class="frame-wrap"><iframe src="dir-3.html" title="方向 3"></iframe></div>
+    <div class="card-foot">580px 右侧抽屉。配置页与运行页完全分离；运行页提供三步阶段时间轴、大号 ETA 看板、并发槽位灯与全高日志流。</div>
+  </article>
+</div>
+</body>
+</html>

@@ -1,13 +1,13 @@
 export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message) }
 }
-export interface ApiOptions { method?: string; body?: any; signal?: AbortSignal }
+export interface ApiOptions { method?: string; body?: any; signal?: AbortSignal; timeoutMs?: number }
 export async function api<T = any>(url: string, options: ApiOptions = {}): Promise<T> {
   const controller = new AbortController()
   const abort = () => controller.abort()
   options.signal?.addEventListener('abort', abort, { once: true })
   if (options.signal?.aborted) controller.abort()
-  const timeout = setTimeout(abort, 60000)
+  const timeout = setTimeout(abort, options.timeoutMs ?? 60000)
   try {
     const response = await fetch(url, {
       method: options.method || 'GET', signal: controller.signal,

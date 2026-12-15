@@ -2,6 +2,7 @@ import { defineComponent, type Component } from 'vue'
 import { createRouter, createWebHistory, type RouteLocationRaw, type RouteRecordRaw, type Router, type RouterHistory } from 'vue-router'
 import TrainingPanel from '@/features/training/TrainingPanel.vue'
 import DatasetPanel from '@/features/dataset/DatasetPanel.vue'
+import AnnotationPanel from '@/features/dataset/AnnotationPanel.vue'
 import NetworkPanel from '@/features/network/NetworkPanel.vue'
 import MultiGpuPanel from '@/features/multi-gpu/MultiGpuPanel.vue'
 import PromptsPanel from '@/features/prompts/PromptsPanel.vue'
@@ -21,6 +22,7 @@ export interface TabItem {
 export const TAB_ITEMS: TabItem[] = [
   { id: 'training', label: '训练', routeName: 'job-training', requiresJob: true },
   { id: 'dataset', label: '数据集', routeName: 'job-dataset', requiresJob: true },
+  { id: 'annotation', label: '打标', routeName: 'job-annotation', requiresJob: true },
   { id: 'network', label: '网络', routeName: 'job-network', requiresJob: true },
   { id: 'multi-gpu', label: '多 GPU', routeName: 'job-multi-gpu', requiresJob: true },
   { id: 'prompts', label: '提示词与生成', routeName: 'job-prompts', requiresJob: true },
@@ -40,6 +42,7 @@ export const EmptyRouteView = defineComponent({ name: 'TensorBoardRouteSlot', re
 const JOB_PANEL_COMPONENTS: Record<string, Component> = {
   training: TrainingPanel,
   dataset: DatasetPanel,
+  annotation: AnnotationPanel,
   network: NetworkPanel,
   'multi-gpu': MultiGpuPanel,
   prompts: PromptsPanel,

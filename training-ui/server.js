@@ -205,26 +205,39 @@ function getGlobalConfig() {
 const { EnvironmentManager } = require('./lib/environment-manager');
 const { TensorBenchmark } = require('./lib/tensor-benchmark');
 const tensorBenchmark = new TensorBenchmark({ root: ROOT_DIR, getConfig: getGlobalConfig, nativePath: toNativePath,
-    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || environmentManager.installing() });
+    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || environmentManager.installing() || annotationService.busy() });
 const environmentManager = new EnvironmentManager({ root: ROOT_DIR, getConfig: getGlobalConfig,
-    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || tbProcesses.size > 0 || tensorBenchmark.busy() });
+    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || tbProcesses.size > 0 || tensorBenchmark.busy() || annotationService.busy() });
 environmentManager.mount(app);
 tensorBenchmark.mount(app);
+const { AnnotationService } = require('./lib/annotations');
+const annotationService = new AnnotationService({ root: ROOT_DIR, getConfig: getGlobalConfig, nativePath: toNativePath,
+    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || environmentManager.installing() || tensorBenchmark.busy() });
+annotationService.mount(app);
 const trainingLeaseFile = path.join(ROOT_DIR, '.runtime', 'ui-training-active.json');
 function updateTrainingLease(active) {
     const temporary = trainingLeaseFile + '.tmp';
     fs.writeFileSync(temporary, JSON.stringify({pid:process.pid,active}));
     fs.renameSync(temporary, trainingLeaseFile);
 }
-setInterval(() => updateTrainingLease(runningJobs.size > 0 || !!persistentGenProcess || tbProcesses.size > 0 || tensorBenchmark.busy()), 1000).unref();
+setInterval(() => updateTrainingLease(runningJobs.size > 0 || !!persistentGenProcess || tbProcesses.size > 0 || tensorBenchmark.busy() || annotationService.busy()), 1000).unref();
 app.use((req, res, next) => {
     const launch = req.method === 'POST' && /^\/api\/jobs\/[^/]+\/(train\/start|generate|tensorboard)$/.test(req.path);
     if (launch && environmentManager.installing()) return res.status(409).json({error:'Environment operation running; wait for it to finish'});
     if (launch && tensorBenchmark.busy()) return res.status(409).json({error:'请先停止性能测试，再启动训练或采样'});
+    if (launch && annotationService.busy()) return res.status(409).json({error:'请先停止标注或等待模型管理完成'});
     if (launch) updateTrainingLease(true);
     next();
 });
 process.on('exit', () => {
+    for (const child of [annotationService.child, annotationService.workerChild]) {
+        if (!child?.pid) continue;
+        try {
+            if (isWindows) execFileSync('taskkill', ['/PID', String(child.pid), '/F', '/T'], {windowsHide:true,stdio:'ignore'});
+            else if (child === annotationService.child) process.kill(-child.pid, 'SIGKILL');
+            else child.kill();
+        } catch (_) {}
+    }
     if (tensorBenchmark.child?.pid) {
         try {
             if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(tensorBenchmark.child.pid), '/F', '/T'], {windowsHide:true,stdio:'ignore'});
@@ -875,6 +888,7 @@ app.delete('/api/jobs/:name', (req, res) => {
 
 // Clone job
 app.post('/api/jobs/:name/clone', (req, res) => {
+    let targetName, createdPath;
     try {
         const sourceName = sanitizeName(req.params.name);
         const sourcePath = getJobPath(sourceName);
@@ -883,7 +897,7 @@ app.post('/api/jobs/:name/clone', (req, res) => {
             return res.status(404).json({ error: 'Source job not found' });
         }
 
-        let targetName = req.body.newName ? sanitizeName(req.body.newName) : null;
+        targetName = req.body.newName ? sanitizeName(req.body.newName) : null;
 
         // Auto-generate name if not provided
         if (!targetName) {
@@ -900,7 +914,8 @@ app.post('/api/jobs/:name/clone', (req, res) => {
             return res.status(409).json({ error: `Job "${targetName}" already exists` });
         }
 
-        fs.mkdirSync(targetPath, { recursive: true });
+        fs.mkdirSync(targetPath);
+        createdPath = targetPath;
         fs.mkdirSync(path.join(targetPath, 'output'), { recursive: true });
         fs.mkdirSync(path.join(targetPath, 'logs'), { recursive: true });
         fs.mkdirSync(path.join(targetPath, 'samples'), { recursive: true });
@@ -925,10 +940,21 @@ app.post('/api/jobs/:name/clone', (req, res) => {
             fs.writeFileSync(path.join(targetPath, 'config.toml'), TOML.stringify(config), 'utf8');
         }
 
-        res.json({ success: true, name: targetName });
+        annotationService.cloneProjectSettings(sourceName, targetName);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (createdPath) {
+            try {
+                const resolvedPath = fs.realpathSync(createdPath);
+                if (path.dirname(resolvedPath) === fs.realpathSync(JOBS_DIR)) {
+                    fs.rmSync(resolvedPath, { recursive: true, force: true });
+                }
+            } catch (cleanupError) {
+                console.error('Failed to clean up incomplete job clone:', cleanupError);
+            }
+        }
+        return res.status(err.code === 'EEXIST' && !createdPath ? 409 : 500).json({ error: err.message });
     }
+    res.json({ success: true, name: targetName });
 });
 
 // --- Prompts API ---

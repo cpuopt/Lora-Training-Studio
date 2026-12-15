@@ -1,0 +1,944 @@
+<!doctype html>
+<html lang="zh-CN" class="dark" data-theme="github-dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Annotation Drawer · 方向 2（合并优化版）</title>
+<style>
+:root { --background:#f5f7fa; --foreground:#202b40; --card:#fff; --primary:#326cd4; --primary-foreground:#fff; --secondary:#e9edf4; --muted:#edf0f5; --muted-foreground:#5a657a; --accent:#e0e9fc; --destructive:#bc364a; --border:#dbe1eb; --success:#1d8f5f; --warning:#b7791f; font-family:Inter,"Segoe UI","Microsoft YaHei",sans-serif; color-scheme:light; }
+.dark { --background:#10151f; --foreground:#e0e7f2; --card:#171e2b; --primary:#86aafa; --primary-foreground:#111b32; --secondary:#222d40; --muted:#1b2434; --muted-foreground:#94a3bb; --accent:#253650; --destructive:#f06a7e; --border:#2b374c; --success:#5ace9d; --warning:#e3b76a; color-scheme:dark; }
+[data-theme="midnight-blue"] { --background:#0c172b; --card:#10213b; --border:#263f61; --primary:#6ec1eb; --muted:#142847; }
+[data-theme="cherry-pink"] { --background:#241622; --card:#2d1e2c; --border:#513347; --primary:#e8a0c1; --muted:#382436; }
+* { box-sizing:border-box; border-color:var(--border); }
+body { margin:0; background:var(--background); color:var(--foreground); font-size:14px; line-height:1.5; overflow:hidden; }
+button { cursor:pointer; font:inherit; color:inherit; background:none; border:0; }
+button:disabled { cursor:not-allowed; opacity:.45; }
+input,select,textarea { font:inherit; color:var(--foreground); }
+:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+
+.studio-bg { display:grid; grid-template-columns:230px 1fr; height:100dvh; opacity:.65; pointer-events:none; user-select:none; }
+.bg-side { border-right:1px solid var(--border); padding:20px 16px; background:var(--card); }
+.bg-brand { display:flex; align-items:center; gap:10px; font-weight:650; font-size:15px; margin-bottom:20px; }
+.bg-mark { width:32px; height:34px; border-radius:8px; background:linear-gradient(140deg,#8cadff,#9c7ae3); color:#14213a; display:grid; place-items:center; font-weight:800; }
+.bg-main { padding:24px 28px; }
+.bg-card { border:1px solid var(--border); border-radius:8px; background:var(--card); padding:16px; margin-top:16px; }
+.drawer-backdrop { position:fixed; inset:0; background:rgba(7,10,18,.58); backdrop-filter:blur(2px); z-index:40; }
+
+.sim-dock { position:fixed; left:18px; bottom:18px; z-index:60; display:flex; flex-direction:column; gap:8px; max-width:360px; }
+.sim-panel { display:flex; flex-wrap:wrap; gap:6px; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--card); box-shadow:0 8px 28px rgba(0,0,0,.35); }
+.sim-label { width:100%; font-size:12px; color:var(--muted-foreground); font-weight:600; }
+.sim-btn { font-size:12px; padding:4px 9px; border-radius:5px; background:var(--secondary); border:1px solid var(--border); }
+.sim-btn.active { background:var(--primary); color:var(--primary-foreground); border-color:var(--primary); }
+.theme-dock { display:flex; gap:4px; padding:5px; border:1px solid var(--border); border-radius:8px; background:var(--card); width:fit-content; box-shadow:0 6px 20px rgba(0,0,0,.3); font-size:12px; }
+.theme-dock button { padding:4px 9px; border-radius:5px; color:var(--muted-foreground); }
+.theme-dock button[aria-pressed="true"] { background:var(--accent); color:var(--foreground); font-weight:600; }
+
+/* Drawer */
+.drawer { position:fixed; top:0; right:0; bottom:0; width:min(620px, 100vw); z-index:50; background:var(--background); border-left:1px solid var(--border); box-shadow:-16px 0 48px rgba(0,0,0,.42); display:flex; flex-direction:column; animation:slideIn .22s cubic-bezier(.16,1,.3,1); }
+@keyframes slideIn { from { transform:translateX(24px); opacity:0; } to { transform:translateX(0); opacity:1; } }
+
+.d-header { padding:14px 20px; border-bottom:1px solid var(--border); background:var(--card); display:flex; align-items:center; gap:12px; flex-shrink:0; }
+.d-title-wrap { flex:1; min-width:0; }
+.d-title { font-size:16px; font-weight:650; margin:0; display:flex; align-items:center; gap:8px; }
+.save-pill { font-size:12px; font-weight:500; color:var(--muted-foreground); display:inline-flex; align-items:center; gap:5px; padding:1px 8px; border-radius:99px; background:var(--muted); }
+.save-dot { width:6px; height:6px; border-radius:50%; background:var(--success); }
+.d-sub { font-size:12px; color:var(--muted-foreground); margin:4px 0 0; display:flex; align-items:center; gap:8px; }
+.d-path { font-family:Consolas,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.icon-close { width:32px; height:32px; border-radius:6px; display:grid; place-items:center; color:var(--muted-foreground); font-size:18px; flex-shrink:0; }
+.icon-close:hover { background:var(--secondary); color:var(--foreground); }
+
+.d-body { flex:1; overflow-y:auto; padding:16px 20px 24px; display:flex; flex-direction:column; gap:12px; scrollbar-width:thin; }
+
+/* Accordion Channel Cards */
+.card { border:1px solid var(--border); border-radius:8px; background:var(--card); overflow:hidden; flex-shrink:0; }
+.card-head { padding:11px 14px; display:flex; align-items:center; gap:10px; background:color-mix(in srgb, var(--muted) 45%, var(--card)); }
+.card-toggle { flex:1; min-width:0; display:flex; align-items:center; justify-content:space-between; gap:10px; text-align:left; }
+.card-name { font-size:14px; font-weight:650; }
+.card-chips { display:flex; gap:5px; flex-wrap:wrap; margin-top:4px; }
+.chip { font-size:12px; padding:1px 7px; border-radius:4px; background:var(--secondary); color:var(--muted-foreground); }
+.chip.ok { color:var(--success); background:color-mix(in srgb, var(--success) 14%, transparent); }
+.chip.warn { color:var(--warning); background:color-mix(in srgb, var(--warning) 14%, transparent); }
+.chev { font-size:12px; color:var(--muted-foreground); transition:transform .15s; flex-shrink:0; }
+.card.collapsed .chev { transform:rotate(-90deg); }
+.card-body { padding:14px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:12px; }
+.card.collapsed .card-body { display:none; }
+.card-body.dimmed { opacity:.45; pointer-events:none; }
+
+.row-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.field { display:flex; flex-direction:column; gap:5px; }
+.field-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:32px; }
+.label { font-size:13px; font-weight:500; }
+.hint { font-size:12px; color:var(--muted-foreground); margin:0; line-height:1.45; }
+.input, .select, .textarea { width:100%; border:1px solid var(--border); border-radius:6px; background:var(--background); color:var(--foreground); padding:6px 10px; font-size:13px; }
+.input, .select { height:34px; }
+.textarea { min-height:72px; resize:vertical; line-height:1.5; }
+.input:focus, .select:focus, .textarea:focus { outline:none; border-color:var(--primary); }
+
+/* Switch, Segmented, Slider, Stepper */
+.switch { position:relative; width:38px; height:22px; border-radius:99px; background:var(--secondary); border:1px solid var(--border); transition:background .18s; flex-shrink:0; }
+.switch[aria-checked="true"] { background:var(--primary); border-color:var(--primary); }
+.switch-thumb { position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%; background:#fff; transition:transform .18s cubic-bezier(.16,1,.3,1); }
+.switch[aria-checked="true"] .switch-thumb { transform:translateX(16px); }
+
+.segmented { display:inline-flex; padding:2px; border-radius:7px; background:var(--muted); border:1px solid var(--border); gap:2px; width:fit-content; }
+.segmented button { padding:4px 10px; border-radius:5px; font-size:12px; font-weight:500; color:var(--muted-foreground); min-height:28px; }
+.segmented button[aria-checked="true"] { background:var(--card); color:var(--foreground); box-shadow:0 1px 3px rgba(0,0,0,.2); }
+
+.slider-row { display:flex; align-items:center; gap:8px; }
+.slider-row input[type="range"] { flex:1; accent-color:var(--primary); cursor:pointer; }
+.num-mini { width:64px; height:30px; text-align:center; padding:2px 4px; font-variant-numeric:tabular-nums; }
+
+.stepper { display:inline-flex; align-items:center; border:1px solid var(--border); border-radius:6px; background:var(--background); overflow:hidden; height:32px; width:fit-content; }
+.stepper button { width:28px; height:100%; display:grid; place-items:center; background:var(--muted); font-weight:600; }
+.stepper button:hover { background:var(--secondary); }
+.stepper input { width:54px; height:100%; border:0; border-left:1px solid var(--border); border-right:1px solid var(--border); background:transparent; text-align:center; font-variant-numeric:tabular-nums; font-size:13px; }
+.btn-sm { height:32px; padding:0 11px; border-radius:6px; font-size:12px; font-weight:500; border:1px solid var(--border); background:var(--secondary); white-space:nowrap; }
+.btn-sm:hover { background:var(--accent); }
+.divider { height:1px; background:var(--border); margin:2px 0; }
+
+/* Fixed Bottom Dock (Telemetry + Logs, both collapsible) */
+.dock { flex-shrink:0; border-top:1px solid var(--border); background:var(--card); max-height:60vh; overflow-y:auto; scrollbar-width:thin; }
+.dock-sec { padding:10px 20px; display:flex; flex-direction:column; gap:10px; }
+.dock-sec + .dock-sec { border-top:1px solid var(--border); }
+.dock-head { display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%; text-align:left; padding:2px 0; }
+.dock-head-left { display:flex; align-items:center; gap:8px; min-width:0; flex-wrap:wrap; }
+.dock-head-right { display:flex; align-items:center; gap:8px; flex-shrink:0; font-size:12px; color:var(--muted-foreground); font-variant-numeric:tabular-nums; }
+.dock-chev { font-size:12px; color:var(--muted-foreground); transition:transform .15s; }
+.dock-sec.collapsed .dock-chev { transform:rotate(-90deg); }
+.dock-body { display:flex; flex-direction:column; gap:10px; }
+.dock-sec.collapsed .dock-body { display:none; }
+
+/* Mini Segmented Bar (shown only when #telBox is collapsed) */
+.tel-mini { display:none; flex-direction:column; gap:6px; }
+.dock-sec.collapsed .tel-mini { display:flex; }
+.seg-track { display:flex; align-items:center; gap:4px; height:8px; width:100%; }
+.seg-part { position:relative; height:100%; background:var(--secondary); border-radius:99px; overflow:hidden; flex:1; }
+.seg-fill { height:100%; border-radius:99px; transition:width .25s ease; }
+.seg-fill.tag { background:var(--primary); }
+.seg-fill.vlm { background:var(--success); }
+.seg-unload-node { width:9px; height:9px; border-radius:50%; background:var(--secondary); border:2px solid var(--border); flex-shrink:0; transition:all .2s; }
+.seg-unload-node.active { background:var(--warning); border-color:var(--warning); box-shadow:0 0 8px var(--warning); }
+.seg-unload-node.done { background:var(--success); border-color:var(--success); }
+.mini-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; color:var(--muted-foreground); font-variant-numeric:tabular-nums; }
+.mini-meta b { color:var(--foreground); font-weight:600; }
+
+.phase-badge { display:inline-flex; align-items:center; gap:6px; font-weight:600; font-size:12px; padding:2px 8px; border-radius:5px; background:var(--accent); color:var(--primary); }
+.phase-badge.unloading { background:color-mix(in srgb, var(--warning) 18%, transparent); color:var(--warning); }
+.phase-badge.done { background:color-mix(in srgb, var(--success) 18%, transparent); color:var(--success); }
+.phase-badge.error { background:color-mix(in srgb, var(--destructive) 18%, transparent); color:var(--destructive); }
+.pulse-dot { width:7px; height:7px; border-radius:50%; background:currentColor; animation:pulse 1.2s infinite; }
+.phase-badge.done .pulse-dot, .phase-badge.error .pulse-dot { animation:none; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+
+.kpi-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; }
+.kpi-card { padding:9px 11px; border-radius:6px; border:1px solid var(--border); background:var(--muted); }
+.kpi-label { font-size:12px; color:var(--muted-foreground); }
+.kpi-val { font-size:18px; font-weight:700; font-variant-numeric:tabular-nums; margin-top:2px; }
+.kpi-sub { font-size:12px; color:var(--muted-foreground); margin-top:2px; font-variant-numeric:tabular-nums; }
+
+.track { display:flex; flex-direction:column; gap:5px; }
+.track-top { display:flex; justify-content:space-between; align-items:center; font-size:12px; font-variant-numeric:tabular-nums; gap:8px; }
+.track-name { font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.bar-bg { height:8px; border-radius:99px; background:var(--secondary); overflow:hidden; }
+.bar-fill { height:100%; border-radius:99px; transition:width .25s ease; }
+.bar-fill.tag { background:var(--primary); }
+.bar-fill.vlm { background:var(--success); }
+
+.unload-bridge { font-size:12px; color:var(--warning); padding:6px 10px; border-radius:6px; background:color-mix(in srgb, var(--warning) 12%, transparent); border:1px dashed color-mix(in srgb, var(--warning) 45%, transparent); }
+.runtime-warn { font-size:12px; color:var(--destructive); padding:6px 10px; border-radius:6px; background:color-mix(in srgb, var(--destructive) 12%, transparent); border:1px solid color-mix(in srgb, var(--destructive) 35%, transparent); margin:0; }
+
+.slots { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; color:var(--muted-foreground); margin-top:2px; }
+.slot-pills { display:flex; gap:4px; flex-wrap:wrap; }
+.slot-pill { width:16px; height:7px; border-radius:3px; background:var(--secondary); transition:background .2s, box-shadow .2s; }
+.slot-pill.busy { background:var(--success); box-shadow:0 0 6px var(--success); }
+
+.tel-foot { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--muted-foreground); font-variant-numeric:tabular-nums; }
+.tel-foot b { color:var(--foreground); }
+
+/* Filterable Log Section inside Dock */
+.log-tools { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.log-rows { max-height:160px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; scrollbar-width:thin; }
+.log-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; padding:6px 9px; border-radius:5px; background:var(--muted); }
+.log-row code { font-family:Consolas,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.log-tag-ok { color:var(--success); flex-shrink:0; font-weight:500; }
+.log-tag-err { color:var(--destructive); flex-shrink:0; font-weight:500; }
+
+/* Footer */
+.d-footer { padding:12px 20px; border-top:1px solid var(--border); background:var(--card); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0; }
+.btn-primary { height:36px; padding:0 18px; border-radius:6px; background:var(--primary); color:var(--primary-foreground); font-size:13px; font-weight:600; }
+.btn-danger { height:36px; padding:0 16px; border-radius:6px; background:var(--destructive); color:#fff; font-size:13px; font-weight:600; }
+
+@media (max-width:600px) { .sim-dock{display:none;} .row-2,.kpi-grid{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+
+<div class="studio-bg" aria-hidden="true">
+  <aside class="bg-side"><div class="bg-brand"><span class="bg-mark">A</span><span>Training Studio</span></div></aside>
+  <main class="bg-main"><h1 style="font-size:20px;margin:0">数据集配置 · rin_style_v3</h1><div class="bg-card">子集 1 · rin_core (48 张)</div></main>
+</div>
+
+<div class="drawer-backdrop"></div>
+
+<div class="sim-dock">
+  <div class="sim-panel">
+    <span class="sim-label">方向 2（合并优化版）演示控制</span>
+    <button class="sim-btn" onclick="setSim('idle')">空闲</button>
+    <button class="sim-btn" onclick="setSim('tag')">Tagger 阶段</button>
+    <button class="sim-btn" onclick="setSim('unload')">卸载过渡</button>
+    <button class="sim-btn active" onclick="setSim('vlm')">VLM 并发</button>
+    <button class="sim-btn" onclick="setSim('err')">失败回退</button>
+    <button class="sim-btn" onclick="setSim('done')">全部完成</button>
+  </div>
+  <div class="theme-dock" role="group" aria-label="主题预览">
+    <button data-theme="github-dark" aria-pressed="true">Dark</button>
+    <button data-theme="github-light">Light</button>
+    <button data-theme="midnight-blue">Midnight</button>
+    <button data-theme="cherry-pink">Cherry</button>
+  </div>
+</div>
+
+<aside class="drawer" role="dialog" aria-label="数据集打标">
+  <header class="d-header">
+    <div class="d-title-wrap">
+      <h2 class="d-title">数据集打标 · rin_style_v3 <span class="save-pill"><span class="save-dot"></span>配置已自动保存</span></h2>
+      <div class="d-sub">
+        <span class="d-path" title="D:\datasets\rin_style_v3\1024\rin_core">D:\datasets\rin_style_v3\1024\rin_core</span>
+      </div>
+    </div>
+    <button class="icon-close" aria-label="关闭抽屉">×</button>
+  </header>
+
+  <div class="d-body">
+    <!-- Card 1: Booru Accordion -->
+    <article class="card collapsed" id="cardBooru">
+      <div class="card-head">
+        <button type="button" class="switch" role="switch" aria-checked="true" aria-label="启用 Booru 标签" onclick="toggleChannel('booru', this)"><span class="switch-thumb"></span></button>
+        <button type="button" class="card-toggle" onclick="this.closest('.card').classList.toggle('collapsed')">
+          <div>
+            <div class="card-name">通道 1 · Booru Tagger (eva02-large-v3)</div>
+            <div class="card-chips" id="booruChips">
+              <span class="chip ok">模型已就绪</span>
+              <span class="chip">CUDA · GPU 0</span>
+              <span class="chip">阈值 0.35 / 0.85</span>
+              <span class="chip">最多 50</span>
+            </div>
+          </div>
+          <span class="chev">▾</span>
+        </button>
+      </div>
+      <div class="card-body">
+        <div class="field-row">
+          <span class="label">推理环境</span>
+          <div class="segmented" role="radiogroup" aria-label="Booru 推理环境">
+            <button type="button" role="radio" aria-checked="false" onclick="pickSeg(this); updateBooruChips()">CPU</button>
+            <button type="button" role="radio" aria-checked="true" onclick="pickSeg(this); updateBooruChips()">CUDA GPU</button>
+            <button type="button" role="radio" aria-checked="false" disabled title="未安装">DirectML (未装)</button>
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field-row">
+            <span class="label">使用 GPU 推理</span>
+            <button type="button" class="switch" role="switch" aria-checked="true" aria-label="使用 GPU 推理" onclick="toggleSwitch(this); updateBooruChips()"><span class="switch-thumb"></span></button>
+          </div>
+          <div class="field-row">
+            <span class="label">GPU 编号</span>
+            <div class="stepper">
+              <button type="button" onclick="step(this,-1,0,63,updateBooruChips)">−</button>
+              <input type="number" id="gpuIdInput" value="0" min="0" max="63" oninput="updateBooruChips()">
+              <button type="button" onclick="step(this,1,0,63,updateBooruChips)">+</button>
+            </div>
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <span class="label">普通标签阈值</span>
+            <div class="slider-row">
+              <input type="range" id="genRange" min="0" max="1" step="0.01" value="0.35" oninput="this.nextElementSibling.value=this.value; updateBooruChips()">
+              <input type="number" id="genNum" class="input num-mini" min="0" max="1" step="0.01" value="0.35" oninput="this.previousElementSibling.value=this.value; updateBooruChips()">
+            </div>
+          </div>
+          <div class="field">
+            <span class="label">角色标签阈值</span>
+            <div class="slider-row">
+              <input type="range" id="charRange" min="0" max="1" step="0.01" value="0.85" oninput="this.nextElementSibling.value=this.value; updateBooruChips()">
+              <input type="number" id="charNum" class="input num-mini" min="0" max="1" step="0.01" value="0.85" oninput="this.previousElementSibling.value=this.value; updateBooruChips()">
+            </div>
+          </div>
+        </div>
+        <div class="field-row">
+          <div>
+            <span class="label">最多标签</span>
+            <p class="hint">0 表示不限制输出数量</p>
+          </div>
+          <div class="stepper">
+            <button type="button" onclick="step(this,-10,0,2000,updateBooruChips)">−</button>
+            <input type="number" id="maxTagsInput" value="50" min="0" max="2000" oninput="updateBooruChips()">
+            <button type="button" onclick="step(this,10,0,2000,updateBooruChips)">+</button>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- Card 2: VLM Accordion (Full Config from dir-1 + CaptionerConfig) -->
+    <article class="card" id="cardVlm">
+      <div class="card-head">
+        <button type="button" class="switch" role="switch" aria-checked="true" aria-label="启用自然语言 VLM" onclick="toggleChannel('vlm', this)"><span class="switch-thumb"></span></button>
+        <button type="button" class="card-toggle" onclick="this.closest('.card').classList.toggle('collapsed')">
+          <div>
+            <div class="card-name">通道 2 · 自然语言 VLM (OpenAI-compatible)</div>
+            <div class="card-chips" id="vlmChips">
+              <span class="chip">qwen2.5-vl-7b-instruct</span>
+              <span class="chip">并发 4</span>
+              <span class="chip ok">喂入标签</span>
+            </div>
+          </div>
+          <span class="chev">▾</span>
+        </button>
+      </div>
+      <div class="card-body">
+        <div class="field-row">
+          <div>
+            <span class="label">VLM 队列并发数</span>
+            <p class="hint">默认 1，范围 1–64。并发任务完成后立即补入下一张，直到队列处理完毕</p>
+          </div>
+          <div class="stepper">
+            <button type="button" onclick="step(this,-1,1,64,onConcurrencyChange)">−</button>
+            <input type="number" id="vlmConcInput" value="4" min="1" max="64" oninput="onConcurrencyChange()">
+            <button type="button" onclick="step(this,1,1,64,onConcurrencyChange)">+</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="row-2">
+          <label class="field">
+            <span class="label">API 基址</span>
+            <input class="input" id="apiEndpoint" value="http://localhost:1234/v1" placeholder="http://localhost:1234/v1">
+          </label>
+          <label class="field">
+            <span class="label">API Key</span>
+            <input class="input" type="password" placeholder="已保存；留空保留原值" autocomplete="new-password">
+          </label>
+        </div>
+
+        <div class="field">
+          <span class="label">视觉模型</span>
+          <div style="display:flex;gap:8px;">
+            <select class="select" id="vlmModelSelect" style="flex:1" onchange="updateVlmChips()">
+              <option value="qwen2.5-vl-7b-instruct">qwen2.5-vl-7b-instruct</option>
+              <option value="gpt-4o-mini">gpt-4o-mini</option>
+              <option value="claude-3-5-sonnet">claude-3-5-sonnet</option>
+            </select>
+            <button type="button" class="btn-sm" onclick="fetchModelsDemo(this)">获取可用模型</button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <p class="hint" style="flex:1;">Ollama：http://localhost:11434/v1；LM Studio：http://localhost:1234/v1。请选择支持视觉输入的模型。</p>
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            <span class="label" style="font-size:12px;color:var(--muted-foreground);">清除已保存 Key</span>
+            <button type="button" class="switch" role="switch" aria-checked="false" aria-label="清除已保存的 API Key" onclick="toggleSwitch(this)"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field-row">
+            <span class="label">最大输出 Tokens</span>
+            <div class="stepper">
+              <button type="button" onclick="step(this,-64,32,8192)">−</button>
+              <input type="number" value="512" min="32" max="8192">
+              <button type="button" onclick="step(this,64,32,8192)">+</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <span class="label">请求超时（秒）</span>
+            <div class="stepper">
+              <button type="button" onclick="step(this,-10,10,600)">−</button>
+              <input type="number" value="60" min="10" max="600">
+              <button type="button" onclick="step(this,10,10,600)">+</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-row">
+          <div>
+            <span class="label">把 Danbooru 标签作为上下文喂给 VLM</span>
+            <p class="hint" id="includeTagsHint">使用带 {tags} 的用户提示词：同时运行 Booru 时用本次标签；仅运行 VLM 时读取已有 TXT 第 1 行。</p>
+          </div>
+          <button type="button" class="switch" id="includeTagsSwitch" role="switch" aria-checked="true" aria-label="把 danbooru 标签作为上下文喂给 VLM" onclick="toggleIncludeTags(this)"><span class="switch-thumb"></span></button>
+        </div>
+
+        <div class="field-row">
+          <span class="label">输出格式</span>
+          <div class="segmented" role="radiogroup" aria-label="输出格式">
+            <button type="button" role="radio" aria-checked="true" onclick="pickSeg(this)">自然语言</button>
+            <button type="button" role="radio" aria-checked="false" onclick="pickSeg(this)">Danbooru 标签</button>
+            <button type="button" role="radio" aria-checked="false" onclick="pickSeg(this)">Hybrid (JSON)</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="label">提示词预设</span>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <select class="select" id="presetSelect" style="height:30px;width:auto;font-size:12px;" onchange="switchPreset(this.value)">
+                <option value="default">默认英文描述</option>
+                <option value="char">角色细节强化</option>
+              </select>
+              <button type="button" class="btn-sm" style="height:30px;" onclick="addPresetDemo()">新增预设</button>
+              <button type="button" class="btn-sm" id="delPresetBtn" style="height:30px;" onclick="delPresetDemo()">删除当前</button>
+            </div>
+          </div>
+        </div>
+
+        <label class="field">
+          <span class="label">预设名称</span>
+          <input class="input" id="presetNameInput" value="默认英文描述">
+        </label>
+
+        <label class="field">
+          <span class="label">系统提示词</span>
+          <textarea class="textarea" id="sysPromptInput" style="min-height:60px;">You are an expert anime illustration captioner. Output clean, objective visual descriptions.</textarea>
+        </label>
+
+        <label class="field">
+          <span class="label" id="userPromptLabel">用户提示词（带标签上下文）</span>
+          <textarea class="textarea" id="userPromptInput">Describe this anime illustration in concise natural English. Reference danbooru tags: {tags}</textarea>
+        </label>
+        <p class="hint">{tags} 为 danbooru 标签，{filename} 为图片文件名。两套用户提示词分别保存，切换不会覆盖。</p>
+      </div>
+    </article>
+  </div>
+
+  <!-- Fixed Bottom Dock: Collapsible Telemetry + Collapsible Logs -->
+  <div class="dock" id="bottomDock">
+    <!-- Collapsible Telemetry Panel (expanded by default) -->
+    <section class="dock-sec" id="telBox" aria-label="打标进度监控">
+      <button type="button" class="dock-head" aria-expanded="true" onclick="toggleDockPanel('telBox', this)">
+        <div class="dock-head-left">
+          <span class="phase-badge" id="phaseBadge"><span class="pulse-dot"></span><span id="phaseLabel">阶段 2/2 · VLM 并发队列中</span></span>
+          <span style="font-size:12px;color:var(--muted-foreground);" id="telSubHead">双通道串行 · Tagger 完成后自动切换</span>
+        </div>
+        <div class="dock-head-right">
+          <span id="telHeaderEta">预计剩余 约 21 秒 · 12:06 完成</span>
+          <span class="dock-chev">▾</span>
+        </div>
+      </button>
+
+      <!-- Mini Segmented Bar (visible only when collapsed) -->
+      <div class="tel-mini" aria-label="折叠态分段进度条">
+        <div class="seg-track">
+          <div class="seg-part" id="miniTagPart" title="Booru Tagger 阶段"><div class="seg-fill tag" id="miniTagFill" style="width:100%"></div></div>
+          <div class="seg-unload-node done" id="miniUnloadNode" title="卸载 Tagger 模型并释放显存"></div>
+          <div class="seg-part" id="miniVlmPart" title="VLM 自然语言阶段"><div class="seg-fill vlm" id="miniVlmFill" style="width:38%"></div></div>
+        </div>
+        <div class="mini-meta">
+          <span>Tag <b id="miniTagCount">48/48</b> · VLM <b id="miniVlmCount">18/48</b> · 失败 <b id="miniFailedCount">0</b></span>
+          <span id="miniEtaText">预计剩余 约 21 秒</span>
+        </div>
+      </div>
+
+      <!-- Expanded Telemetry Body -->
+      <div class="dock-body">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label" id="kpiTotalLabel">总进度（双通道）</div>
+            <div class="kpi-val" id="kpiDone">66 / 96</div>
+            <div class="kpi-sub" id="kpiDoneSub">总完成度 69%</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">预计剩余时间</div>
+            <div class="kpi-val" id="kpiEta">约 21 秒</div>
+            <div class="kpi-sub" id="kpiRate">EWMA 1.4 张/秒</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">预计完成时刻</div>
+            <div class="kpi-val" id="kpiFinish">12:06</div>
+            <div class="kpi-sub" id="kpiDevice">CUDA · GPU 0</div>
+          </div>
+        </div>
+
+        <div class="track" id="trackTag">
+          <div class="track-top">
+            <span class="track-name">① Tagger 阶段 <span class="chip ok" id="tSpeed">已完成 · 9.6 张/秒</span></span>
+            <span id="tCnt">48 / 48 (100%)</span>
+          </div>
+          <div class="bar-bg"><div class="bar-fill tag" id="tBar" style="width:100%"></div></div>
+        </div>
+
+        <div class="unload-bridge" id="unloadBridge" hidden>正在卸载 Tagger 模型并等待进程退出以释放显存，随后启动 VLM 并发队列…</div>
+
+        <div class="track" id="trackVlm">
+          <div class="track-top">
+            <span class="track-name">② VLM 阶段 <span class="chip" id="vSpeed">1.4 张/秒 · 并发 4</span></span>
+            <span id="vCnt">18 / 48 (38%)</span>
+          </div>
+          <div class="bar-bg"><div class="bar-fill vlm" id="vBar" style="width:38%"></div></div>
+          <div class="slots">
+            <span id="slotLabel">VLM 并发槽位 (4/4 活跃)：</span>
+            <div class="slot-pills" id="slotPills"></div>
+          </div>
+        </div>
+
+        <p class="runtime-warn" id="runtimeWarn" hidden></p>
+
+        <div class="tel-foot">
+          <span>已写入 TXT: <b id="writtenCount">48</b> · 成功: <b id="succeededCount">48</b> · 失败: <b id="failedCount">0</b></span>
+          <span id="runtimeProvider">实际推理：CUDAExecutionProvider · GPU 0</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Filterable Log Panel (collapsed by default) -->
+    <section class="dock-sec collapsed" id="logBox" aria-label="处理记录">
+      <button type="button" class="dock-head" aria-expanded="false" onclick="toggleDockPanel('logBox', this)">
+        <div class="dock-head-left">
+          <span style="font-size:13px;font-weight:650;">处理记录 (<span id="logHeaderCount">4</span>)</span>
+        </div>
+        <div class="dock-head-right">
+          <span>点击展开明细</span>
+          <span class="dock-chev">▾</span>
+        </div>
+      </button>
+      <div class="dock-body">
+        <div class="log-tools">
+          <div class="segmented" role="radiogroup" aria-label="记录筛选" onclick="event.stopPropagation()">
+            <button type="button" role="radio" aria-checked="true" onclick="event.stopPropagation(); filterLogs('all', this)">全部 (<span id="cntAll">4</span>)</button>
+            <button type="button" role="radio" aria-checked="false" onclick="event.stopPropagation(); filterLogs('ok', this)">已更新 (<span id="cntOk">4</span>)</button>
+            <button type="button" role="radio" aria-checked="false" onclick="event.stopPropagation(); filterLogs('err', this)">失败 (<span id="cntErr">0</span>)</button>
+          </div>
+        </div>
+        <div class="log-rows" id="logRows"></div>
+      </div>
+    </section>
+  </div>
+
+  <footer class="d-footer">
+    <div style="display:flex;align-items:center;gap:8px;">
+      <button type="button" class="switch" role="switch" aria-checked="false" aria-label="包含子目录" onclick="toggleSwitch(this)"><span class="switch-thumb"></span></button>
+      <span class="label">包含子目录</span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn-danger" id="stopBtn" onclick="setSim('idle')">停止打标</button>
+      <button type="button" class="btn-primary" id="startBtn" onclick="setSim('tag')" style="display:none">开始打标</button>
+    </div>
+  </footer>
+</aside>
+
+<script>
+document.querySelectorAll('.theme-dock button').forEach(b => b.onclick = () => {
+  const t = b.dataset.theme; document.documentElement.dataset.theme = t;
+  document.documentElement.classList.toggle('dark', t !== 'github-light');
+  document.querySelectorAll('.theme-dock button').forEach(x => x.setAttribute('aria-pressed', x === b));
+});
+
+const state = {
+  booru: true,
+  vlm: true,
+  includeTags: true,
+  concurrency: 4,
+  logFilter: 'all',
+  presets: {
+    default: {
+      name: '默认英文描述',
+      system: 'You are an expert anime illustration captioner. Output clean, objective visual descriptions.',
+      userWithTags: 'Describe this anime illustration in concise natural English. Reference danbooru tags: {tags}',
+      userNoTags: 'Describe this anime illustration in concise natural English.'
+    },
+    char: {
+      name: '角色细节强化',
+      system: 'Focus on character appearance, outfit, pose, expression, and lighting.',
+      userWithTags: 'Detail the character and background based on tags ({tags}) for {filename}.',
+      userNoTags: 'Detail the character appearance, outfit, and background for {filename}.'
+    }
+  },
+  activePreset: 'default'
+};
+
+function toggleSwitch(el) {
+  el.setAttribute('aria-checked', String(el.getAttribute('aria-checked') !== 'true'));
+}
+
+function toggleDockPanel(id, btn) {
+  const sec = document.getElementById(id);
+  const collapsed = sec.classList.toggle('collapsed');
+  btn.setAttribute('aria-expanded', String(!collapsed));
+}
+
+function toggleChannel(ch, el) {
+  const next = el.getAttribute('aria-checked') !== 'true';
+  el.setAttribute('aria-checked', String(next));
+  state[ch] = next;
+  const cardId = ch === 'booru' ? 'cardBooru' : 'cardVlm';
+  document.querySelector(`#${cardId} .card-body`).classList.toggle('dimmed', !next);
+  document.getElementById('trackTag').style.display = state.booru ? 'flex' : 'none';
+  document.getElementById('trackVlm').style.display = state.vlm ? 'flex' : 'none';
+  document.getElementById('miniTagPart').style.display = state.booru ? 'block' : 'none';
+  document.getElementById('miniVlmPart').style.display = state.vlm ? 'block' : 'none';
+  document.getElementById('miniUnloadNode').style.display = (state.booru && state.vlm) ? 'block' : 'none';
+}
+
+function pickSeg(btn) {
+  btn.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', b === btn ? 'true' : 'false'));
+}
+
+function step(btn, d, min, max, cb) {
+  const i = btn.parentElement.querySelector('input');
+  i.value = Math.min(max, Math.max(min, (parseInt(i.value, 10) || 0) + d));
+  if (cb) cb();
+}
+
+function updateBooruChips() {
+  const env = document.querySelector('#cardBooru .segmented button[aria-checked="true"]')?.textContent || 'CUDA GPU';
+  const gpuId = document.getElementById('gpuIdInput').value;
+  const gen = document.getElementById('genNum').value;
+  const chr = document.getElementById('charNum').value;
+  const maxT = document.getElementById('maxTagsInput').value;
+  document.getElementById('booruChips').innerHTML = `
+    <span class="chip ok">模型已就绪</span>
+    <span class="chip">${env.includes('CPU') ? 'CPU' : `CUDA · GPU ${gpuId}`}</span>
+    <span class="chip">阈值 ${gen} / ${chr}</span>
+    <span class="chip">${maxT === '0' ? '标签不限' : `最多 ${maxT}`}</span>
+  `;
+}
+
+function updateVlmChips() {
+  const model = document.getElementById('vlmModelSelect').value;
+  const conc = document.getElementById('vlmConcInput').value;
+  document.getElementById('vlmChips').innerHTML = `
+    <span class="chip">${model}</span>
+    <span class="chip">并发 ${conc}</span>
+    <span class="chip ${state.includeTags ? 'ok' : ''}">${state.includeTags ? '喂入标签' : '不喂标签'}</span>
+  `;
+}
+
+function onConcurrencyChange() {
+  state.concurrency = Math.min(64, Math.max(1, parseInt(document.getElementById('vlmConcInput').value, 10) || 1));
+  updateVlmChips();
+  renderSlots(currentSimMode === 'vlm' ? state.concurrency : 0, state.concurrency);
+}
+
+function toggleIncludeTags(el) {
+  const p = state.presets[state.activePreset];
+  const ta = document.getElementById('userPromptInput');
+  if (state.includeTags) p.userWithTags = ta.value; else p.userNoTags = ta.value;
+  state.includeTags = el.getAttribute('aria-checked') !== 'true';
+  el.setAttribute('aria-checked', String(state.includeTags));
+  document.getElementById('userPromptLabel').textContent = state.includeTags ? '用户提示词（带标签上下文）' : '用户提示词（不带标签上下文）';
+  document.getElementById('includeTagsHint').textContent = state.includeTags
+    ? '使用带 {tags} 的用户提示词：同时运行 Booru 时用本次标签；仅运行 VLM 时读取已有 TXT 第 1 行。'
+    : '使用普通用户提示词，不向 VLM 传入 danbooru 标签。';
+  ta.value = state.includeTags ? p.userWithTags : p.userNoTags;
+  updateVlmChips();
+}
+
+function switchPreset(id) {
+  state.activePreset = id;
+  const p = state.presets[id];
+  document.getElementById('presetNameInput').value = p.name;
+  document.getElementById('sysPromptInput').value = p.system;
+  document.getElementById('userPromptInput').value = state.includeTags ? p.userWithTags : p.userNoTags;
+}
+
+function addPresetDemo() {
+  const id = `custom-${Date.now().toString(36)}`;
+  state.presets[id] = {
+    name: '新预设',
+    system: '',
+    userWithTags: 'Describe this image in English. Reference danbooru tags: {tags}',
+    userNoTags: 'Describe this image in English.'
+  };
+  const sel = document.getElementById('presetSelect');
+  const opt = document.createElement('option');
+  opt.value = id; opt.textContent = '新预设';
+  sel.appendChild(opt);
+  sel.value = id;
+  switchPreset(id);
+}
+
+function delPresetDemo() {
+  const sel = document.getElementById('presetSelect');
+  if (sel.options.length < 2) return;
+  delete state.presets[sel.value];
+  sel.remove(sel.selectedIndex);
+  switchPreset(sel.value);
+}
+
+function fetchModelsDemo(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true; btn.textContent = '获取中…';
+  setTimeout(() => { btn.disabled = false; btn.textContent = orig; }, 500);
+}
+
+function renderSlots(activeCount, totalCount) {
+  const shown = Math.min(totalCount, 16);
+  const pills = Array.from({ length: shown }, (_, i) =>
+    `<span class="slot-pill ${i < activeCount ? 'busy' : ''}"></span>`
+  ).join('') + (totalCount > 16 ? `<span style="font-size:11px;">+${totalCount - 16}</span>` : '');
+  document.getElementById('slotPills').innerHTML = pills;
+  document.getElementById('slotLabel').textContent = `VLM 并发槽位 (${activeCount}/${totalCount} 活跃)：`;
+}
+
+const sampleLogs = [
+  { path: 'rin_core/0018_cafe_window.png', ok: true, msg: '双通道已写入' },
+  { path: 'rin_core/0017_rain_umbrella.png', ok: true, msg: '双通道已写入' },
+  { path: 'rin_core/0016_sunset_bridge.png', ok: true, msg: '双通道已写入' },
+  { path: 'rin_core/0015_rooftop_breeze.png', ok: true, msg: '双通道已写入' }
+];
+const errLogs = [
+  { path: 'rin_core/0012_night_alley.png', ok: false, msg: 'VLM 请求超时（仅保留 Tag）' },
+  { path: 'rin_core/0011_festival_crowd.png', ok: true, msg: '双通道已写入' },
+  { path: 'rin_core/0010_library_desk.png', ok: false, msg: 'VLM 502 Bad Gateway' },
+  { path: 'rin_core/0009_classroom_sun.png', ok: true, msg: '双通道已写入' }
+];
+
+function renderLogs(list) {
+  const okCount = list.filter(x => x.ok).length;
+  const errCount = list.length - okCount;
+  document.getElementById('logHeaderCount').textContent = list.length;
+  document.getElementById('cntAll').textContent = list.length;
+  document.getElementById('cntOk').textContent = okCount;
+  document.getElementById('cntErr').textContent = errCount;
+  const filtered = list.filter(x => state.logFilter === 'all' || (state.logFilter === 'ok' ? x.ok : !x.ok));
+  document.getElementById('logRows').innerHTML = filtered.map(x =>
+    `<div class="log-row"><code>${x.path}</code><span class="${x.ok ? 'log-tag-ok' : 'log-tag-err'}">${x.msg}</span></div>`
+  ).join('') || '<div class="hint" style="padding:6px 2px;">当前筛选下暂无记录</div>';
+}
+
+function renderMini({ tagged, vlm, phase, failed, etaText }) {
+  document.getElementById('miniTagPart').style.display = state.booru ? 'block' : 'none';
+  document.getElementById('miniVlmPart').style.display = state.vlm ? 'block' : 'none';
+  document.getElementById('miniUnloadNode').style.display = (state.booru && state.vlm) ? 'block' : 'none';
+  document.getElementById('miniTagFill').style.width = `${(tagged / 48) * 100}%`;
+  document.getElementById('miniVlmFill').style.width = `${(vlm / 48) * 100}%`;
+  document.getElementById('miniUnloadNode').className = 'seg-unload-node' +
+    (phase === 'unloading' ? ' active' : (vlm > 0 || phase === 'done') ? ' done' : '');
+  document.getElementById('miniTagCount').textContent = `${tagged}/48`;
+  document.getElementById('miniVlmCount').textContent = `${vlm}/48`;
+  document.getElementById('miniFailedCount').textContent = String(failed);
+  document.getElementById('miniEtaText').textContent = etaText;
+  document.getElementById('telHeaderEta').textContent = etaText;
+}
+
+function filterLogs(f, btn) {
+  state.logFilter = f;
+  pickSeg(btn);
+  renderLogs(currentSimMode === 'err' ? errLogs : sampleLogs);
+}
+
+/* EWMA (alpha = 0.3) ETA Simulator */
+const ewma = { phase: '', lastCount: 0, lastAt: 0, rate: 0 };
+function updateEwma(phase, count) {
+  const now = performance.now() / 1000;
+  if (ewma.phase !== phase) {
+    ewma.phase = phase; ewma.lastCount = count; ewma.lastAt = now; ewma.rate = 0;
+    return 0;
+  }
+  const dc = count - ewma.lastCount;
+  const dt = now - ewma.lastAt;
+  if (dc > 0 && dt > 0.15) {
+    const inst = dc / dt;
+    ewma.rate = ewma.rate > 0 ? (0.3 * inst + 0.7 * ewma.rate) : inst;
+    ewma.lastCount = count; ewma.lastAt = now;
+  }
+  return ewma.rate;
+}
+
+function fmtRem(sec) {
+  if (!isFinite(sec) || sec <= 0) return '待估算…';
+  if (sec < 60) return `约 ${Math.ceil(sec)} 秒`;
+  const m = Math.floor(sec / 60), s = Math.ceil(sec % 60);
+  return `约 ${m} 分 ${s} 秒`;
+}
+function fmtFinish(sec) {
+  if (!isFinite(sec) || sec <= 0) return '--:--';
+  const d = new Date(Date.now() + sec * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+let timer = null, currentSimMode = 'vlm';
+function setSim(mode) {
+  clearInterval(timer);
+  currentSimMode = mode;
+  document.querySelectorAll('.sim-btn').forEach(b => b.classList.toggle('active', b.getAttribute('onclick').includes(`'${mode}'`)));
+
+  const dock = document.getElementById('bottomDock');
+  const stop = document.getElementById('stopBtn');
+  const start = document.getElementById('startBtn');
+  const badge = document.getElementById('phaseBadge');
+  const label = document.getElementById('phaseLabel');
+  const warn = document.getElementById('runtimeWarn');
+  const bridge = document.getElementById('unloadBridge');
+
+  if (mode === 'idle') {
+    dock.style.display = 'none';
+    stop.style.display = 'none'; start.style.display = 'inline-flex';
+    return;
+  }
+  dock.style.display = 'block';
+  warn.hidden = true; bridge.hidden = true;
+
+  if (mode === 'err') {
+    stop.style.display = 'none'; start.style.display = 'inline-flex';
+    badge.className = 'phase-badge error';
+    label.textContent = '阶段 2/2 · VLM 部分失败';
+    document.getElementById('kpiDone').textContent = '60 / 96';
+    document.getElementById('kpiDoneSub').textContent = '总完成度 63%';
+    document.getElementById('kpiEta').textContent = '已停止';
+    document.getElementById('kpiRate').textContent = '失败 2 张';
+    document.getElementById('kpiFinish').textContent = '--:--';
+    document.getElementById('kpiDevice').textContent = 'CPU (已回退)';
+    document.getElementById('tBar').style.width = '100%';
+    document.getElementById('tCnt').textContent = '48 / 48 (100%)';
+    document.getElementById('tSpeed').textContent = '已完成 · 3.1 张/秒 (CPU)';
+    document.getElementById('vBar').style.width = '25%';
+    document.getElementById('vCnt').textContent = '12 / 48 (25%)';
+    document.getElementById('vSpeed').textContent = `并发 ${state.concurrency}`;
+    renderSlots(0, state.concurrency);
+    warn.hidden = false;
+    warn.textContent = 'CUDA 显存不足，Tagger 已自动回退至 CPUExecutionProvider；VLM 队列中有 2 张请求超时。';
+    document.getElementById('writtenCount').textContent = '48';
+    document.getElementById('succeededCount').textContent = '46';
+    document.getElementById('failedCount').textContent = '2';
+    document.getElementById('runtimeProvider').textContent = '实际推理：CPUExecutionProvider (已回退)';
+    renderMini({ tagged: 48, vlm: 12, phase: 'err', failed: 2, etaText: '已停止 · 失败 2 张' });
+    renderLogs(errLogs);
+    return;
+  }
+
+  if (mode === 'done') {
+    stop.style.display = 'none'; start.style.display = 'inline-flex';
+    badge.className = 'phase-badge done';
+    label.textContent = '打标已完成 · 48/48';
+    document.getElementById('kpiDone').textContent = '96 / 96';
+    document.getElementById('kpiDoneSub').textContent = '总完成度 100%';
+    document.getElementById('kpiEta').textContent = '0 秒';
+    document.getElementById('kpiRate').textContent = '总耗时 1 分 14 秒';
+    document.getElementById('kpiFinish').textContent = fmtFinish(0);
+    document.getElementById('kpiDevice').textContent = 'CUDA · GPU 0';
+    document.getElementById('tBar').style.width = '100%';
+    document.getElementById('tCnt').textContent = '48 / 48 (100%)';
+    document.getElementById('tSpeed').textContent = '已完成 · 9.6 张/秒';
+    document.getElementById('vBar').style.width = '100%';
+    document.getElementById('vCnt').textContent = '48 / 48 (100%)';
+    document.getElementById('vSpeed').textContent = `已完成 · 并发 ${state.concurrency}`;
+    renderSlots(0, state.concurrency);
+    document.getElementById('writtenCount').textContent = '48';
+    document.getElementById('succeededCount').textContent = '48';
+    document.getElementById('failedCount').textContent = '0';
+    document.getElementById('runtimeProvider').textContent = '实际推理：CUDAExecutionProvider · GPU 0';
+    renderMini({ tagged: 48, vlm: 48, phase: 'done', failed: 0, etaText: '全部完成 · 总耗时 1 分 14 秒' });
+    renderLogs(sampleLogs);
+    return;
+  }
+
+  if (mode === 'unload') {
+    stop.style.display = 'inline-flex'; start.style.display = 'none';
+    badge.className = 'phase-badge unloading';
+    label.textContent = '过渡中 · 卸载 Tagger 模型';
+    bridge.hidden = false;
+    document.getElementById('kpiDone').textContent = '48 / 96';
+    document.getElementById('kpiDoneSub').textContent = '总完成度 50%';
+    document.getElementById('kpiEta').textContent = '待估算…';
+    document.getElementById('kpiRate').textContent = '正在释放显存';
+    document.getElementById('kpiFinish').textContent = '--:--';
+    document.getElementById('tBar').style.width = '100%';
+    document.getElementById('tCnt').textContent = '48 / 48 (100%)';
+    document.getElementById('vBar').style.width = '0%';
+    document.getElementById('vCnt').textContent = '0 / 48 (0%)';
+    renderSlots(0, state.concurrency);
+    renderMini({ tagged: 48, vlm: 0, phase: 'unloading', failed: 0, etaText: '正在释放显存…' });
+    renderLogs(sampleLogs);
+    return;
+  }
+
+  stop.style.display = 'inline-flex'; start.style.display = 'none';
+  renderLogs(sampleLogs);
+  let t = mode === 'vlm' ? 48 : 10;
+  let v = mode === 'vlm' ? 18 : 0;
+  let unloadTicks = 0;
+
+  const tick = () => {
+    const totalUnits = (state.booru ? 48 : 0) + (state.vlm ? 48 : 0);
+    if (state.booru && t < 48) {
+      t = Math.min(48, t + 5);
+      const rate = updateEwma('tagging', t) || 6.8;
+      const rem = (48 - t) / rate;
+      const doneUnits = t;
+      badge.className = 'phase-badge';
+      label.textContent = '阶段 1/2 · Tagger 推理中';
+      bridge.hidden = true;
+      document.getElementById('kpiDone').textContent = `${doneUnits} / ${totalUnits}`;
+      document.getElementById('kpiDoneSub').textContent = `总完成度 ${Math.round((doneUnits / totalUnits) * 100)}%`;
+      document.getElementById('kpiEta').textContent = `Tag ${fmtRem(rem)}`;
+      document.getElementById('kpiRate').textContent = state.vlm ? 'VLM 待开始后估算' : `EWMA ${rate.toFixed(1)} 张/秒`;
+      document.getElementById('kpiFinish').textContent = state.vlm ? '--:--' : fmtFinish(rem);
+      document.getElementById('tBar').style.width = `${(t / 48) * 100}%`;
+      document.getElementById('tCnt').textContent = `${t} / 48 (${Math.round((t / 48) * 100)}%)`;
+      document.getElementById('tSpeed').textContent = `${rate.toFixed(1)} 张/秒`;
+      document.getElementById('vBar').style.width = '0%';
+      document.getElementById('vCnt').textContent = '0 / 48 (0%)';
+      renderSlots(0, state.concurrency);
+      document.getElementById('writtenCount').textContent = String(t);
+      document.getElementById('succeededCount').textContent = String(t);
+      renderMini({
+        tagged: t, vlm: 0, phase: 'tagging', failed: 0,
+        etaText: state.vlm ? `Tag 剩余 ${fmtRem(rem)} · VLM 待估算` : `预计剩余 ${fmtRem(rem)} · ${fmtFinish(rem)} 完成`
+      });
+    } else if (state.booru && state.vlm && v === 0 && unloadTicks < 2) {
+      unloadTicks++;
+      badge.className = 'phase-badge unloading';
+      label.textContent = '过渡中 · 卸载 Tagger 模型';
+      bridge.hidden = false;
+      document.getElementById('kpiDone').textContent = `48 / ${totalUnits}`;
+      document.getElementById('kpiDoneSub').textContent = `总完成度 ${Math.round((48 / totalUnits) * 100)}%`;
+      document.getElementById('kpiEta').textContent = '待估算…';
+      document.getElementById('kpiRate').textContent = '释放显存中';
+      document.getElementById('kpiFinish').textContent = '--:--';
+      document.getElementById('tBar').style.width = '100%';
+      document.getElementById('tCnt').textContent = '48 / 48 (100%)';
+      renderSlots(0, state.concurrency);
+      renderMini({ tagged: 48, vlm: 0, phase: 'unloading', failed: 0, etaText: '正在释放显存…' });
+    } else if (state.vlm) {
+      v = Math.min(48, v + 2);
+      if (v >= 48) return setSim('done');
+      const rate = updateEwma('vlm', v) || 1.4;
+      const rem = (48 - v) / rate;
+      const doneUnits = (state.booru ? 48 : 0) + v;
+      badge.className = 'phase-badge';
+      label.textContent = `阶段 ${state.booru ? '2/2' : '1/1'} · VLM 并发队列中`;
+      bridge.hidden = true;
+      document.getElementById('kpiDone').textContent = `${doneUnits} / ${totalUnits}`;
+      document.getElementById('kpiDoneSub').textContent = `总完成度 ${Math.round((doneUnits / totalUnits) * 100)}%`;
+      document.getElementById('kpiEta').textContent = fmtRem(rem);
+      document.getElementById('kpiRate').textContent = `EWMA ${rate.toFixed(1)} 张/秒`;
+      document.getElementById('kpiFinish').textContent = fmtFinish(rem);
+      document.getElementById('tBar').style.width = '100%';
+      document.getElementById('tCnt').textContent = '48 / 48 (100%)';
+      document.getElementById('tSpeed').textContent = '已完成 · 9.6 张/秒';
+      document.getElementById('vBar').style.width = `${(v / 48) * 100}%`;
+      document.getElementById('vCnt').textContent = `${v} / 48 (${Math.round((v / 48) * 100)}%)`;
+      document.getElementById('vSpeed').textContent = `${rate.toFixed(1)} 张/秒 · 并发 ${state.concurrency}`;
+      renderSlots(Math.min(state.concurrency, 48 - v), state.concurrency);
+      document.getElementById('writtenCount').textContent = '48';
+      document.getElementById('succeededCount').textContent = '48';
+      renderMini({
+        tagged: state.booru ? 48 : 0, vlm: v, phase: 'vlm', failed: 0,
+        etaText: `预计剩余 ${fmtRem(rem)} · ${fmtFinish(rem)} 完成`
+      });
+    } else {
+      return setSim('done');
+    }
+  };
+  tick();
+  timer = setInterval(tick, 750);
+}
+
+renderSlots(state.concurrency, state.concurrency);
+setSim('vlm');
+</script>
+</body>
+</html>

@@ -53,6 +53,12 @@ beforeEach(() => {
     if (url === '/api/system/gpus') return [{ index: 0, name: 'RTX 4090' }]
     if (url === '/api/jobs') return [{ name: 'task #1', architecture: 'anima', running: false }, { name: 'job2', architecture: 'anima', running: false }]
     if (url === '/api/training-queue') return { active: null, pending: [], lastFailure: null }
+    if (url === '/api/annotations/models') return { installed: true, downloaded: true }
+    if (url.startsWith('/api/annotations/settings?')) {
+      const project = new URL(url, 'http://test').searchParams.get('project')
+      return { directory: project === 'task #1' ? '/annotations/one' : '', endpoint: '', model: '', max_tokens: 512, timeout: 120, include_tags: true,
+        prompts: [{ id: 'default', name: '默认', system: '', user: 'Describe the image.', user_with_tags: 'Describe the image using {tags}.', output_format: 'nl_caption' }], prompt_id: 'default' }
+    }
     if (url === '/api/jobs/task%20%231') return makeJobDoc('task #1')
     if (url === '/api/jobs/job2') return makeJobDoc('job2')
     if (url.endsWith('/prompts')) return { prompts: ['a fox --w 1024 --h 1024 --s 20 --l 3.5 --d 42'] }
@@ -87,6 +93,22 @@ async function mountAt(initialPath: string) {
 }
 
 describe('Vue Router + KeepAlive + isolated TensorBoard', () => {
+  it('opens tagging in a dedicated tab and loads the current project path on switches', async () => {
+    const { w, router } = await mountAt('/jobs/task%20%231/dataset')
+    const pathInput = 'input[placeholder="输入服务器上的数据集绝对路径"]'
+    expect(w.find(pathInput).exists()).toBe(false)
+    await w.findAll('.tabs button').find(b => b.text() === '打标')!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/jobs/task%20%231/annotation')
+    expect(w.get(pathInput).element).toHaveProperty('value', '/annotations/one')
+    expect(mockApi).toHaveBeenCalledWith('/api/annotations/settings?project=task+%231')
+
+    await router.push('/jobs/job2/annotation')
+    await flushPromises()
+    expect(w.get(pathInput).element).toHaveProperty('value', '')
+    expect(mockApi).toHaveBeenCalledWith('/api/annotations/settings?project=job2')
+  })
+
   it('offers to queue a task during another training run and shows its position in the sidebar', async () => {
     const original = mockApi.getMockImplementation()!
     let pending: string[] = []
