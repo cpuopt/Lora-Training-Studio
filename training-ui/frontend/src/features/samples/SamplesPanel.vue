@@ -7,10 +7,35 @@ import SampleViewer from './SampleViewer.vue'
 const store = useEditorStore()
 const groups = ref<Group[]>([]), selected = ref(new Set<string>()), anchor = ref<string|null>(null)
 const filter = ref(''), loading = ref(false), error = ref(''), metadata = ref('')
-const activePrompt = ref<string|null>(null), thumbnailSize = ref(108), selecting = ref(false)
-const sort = ref('custom')
-const horizontal = ref(false)
-const groupsHorizontal = ref(true)
+const activePrompt = ref<string|null>(null), selecting = ref(false)
+const defaultPreferences = {
+  sort: 'oldest' as 'custom' | 'newest' | 'oldest',
+  thumbnailSize: 108,
+  horizontal: true,
+  groupsHorizontal: false,
+}
+function readPreferences(name: string | null): typeof defaultPreferences {
+  if (!name) return { ...defaultPreferences }
+  try {
+    const saved = JSON.parse(localStorage.getItem(`sample_preferences_${name}`) || 'null')
+    const { sort, thumbnailSize, horizontal, groupsHorizontal } = saved ?? {}
+    return {
+      sort: sort === 'custom' || sort === 'newest' ? sort : defaultPreferences.sort,
+      thumbnailSize: typeof thumbnailSize === 'number' && thumbnailSize >= 90 && thumbnailSize <= 210
+        ? thumbnailSize : defaultPreferences.thumbnailSize,
+      horizontal: typeof horizontal === 'boolean' ? horizontal : defaultPreferences.horizontal,
+      groupsHorizontal: typeof groupsHorizontal === 'boolean' ? groupsHorizontal : defaultPreferences.groupsHorizontal,
+    }
+  } catch { return { ...defaultPreferences } }
+}
+const preferences = ref(readPreferences(store.name))
+watch(() => store.name, name => { preferences.value = readPreferences(name) }, { flush: 'sync' })
+watch(preferences, (value, previous) => {
+  // Task switches replace the object. Only edits to the current task are persisted.
+  if (value === previous && store.name) {
+    localStorage.setItem(`sample_preferences_${store.name}`, JSON.stringify(value))
+  }
+}, { deep: true, flush: 'sync' })
 const lightbox = ref<Sample|null>(null), root = ref<HTMLElement|null>(null)
 const dragPaths = ref<string[]>([]), dragOver = ref('')
 const box = reactive({ active: false, x: 0, y: 0, left: 0, top: 0, width: 0, height: 0 })
@@ -25,7 +50,13 @@ const matchingGroups = computed(() => {
   if (!query) return groups.value.filter(group => group.images.length)
   return groups.value.map(group => ({ ...group, images: group.images.filter(image => image.name.toLowerCase().includes(query) || imageLabel(image).toLowerCase().includes(query)) })).filter(group => group.images.length)
 })
-const visibleGroups = computed(() => matchingGroups.value.filter(group => activePrompt.value === null || group.key === activePrompt.value).map(group => ({ ...group, images: sort.value === 'custom' ? group.images : [...group.images].sort((a,b) => sort.value === 'oldest' ? a.mtime-b.mtime : b.mtime-a.mtime) })))
+const visibleGroups = computed(() => {
+  const { sort } = preferences.value
+  return matchingGroups.value.filter(group => activePrompt.value === null || group.key === activePrompt.value).map(group => ({
+    ...group,
+    images: sort === 'custom' ? group.images : [...group.images].sort((a,b) => sort === 'oldest' ? a.mtime-b.mtime : b.mtime-a.mtime),
+  }))
+})
 const images = computed(() => visibleGroups.value.flatMap(group => group.images))
 const allImages = computed(() => groups.value.flatMap(group => group.images))
 const lightboxIndex = computed(() => images.value.findIndex(image => image.path === lightbox.value?.path))
@@ -64,7 +95,7 @@ async function refresh() {
 }
 watch(() => store.name, () => {
   generation++; controller?.abort(); metadataController?.abort(); cancelScheduledRefresh(); lastSamples = undefined
-  groups.value = []; selected.value.clear(); lightbox.value = null; anchor.value = null; filter.value = ''; activePrompt.value = null; selecting.value = false; sort.value = 'custom'; loading.value = false
+  groups.value = []; selected.value.clear(); lightbox.value = null; anchor.value = null; filter.value = ''; activePrompt.value = null; selecting.value = false; loading.value = false
   if (active) void refresh()
 })
 function cancelScheduledRefresh() {
@@ -123,11 +154,11 @@ function dragStart(event: DragEvent, image: Sample) {
 function drop(event: DragEvent, group: string, image?: Sample) {
   event.preventDefault(); event.stopPropagation()
   const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  const after = !!image && (horizontal.value
+  const after = !!image && (preferences.value.horizontal
     ? event.clientX > bounds.left + bounds.width / 2
     : event.clientY > bounds.top + bounds.height / 2)
   groups.value = moveSamples(groups.value, dragPaths.value, group, image?.path, after)
-  sort.value = 'custom'
+  preferences.value.sort = 'custom'
   saveOrder(); dragOver.value = ''; dragPaths.value = []
 }
 function cards(): HTMLElement[] { return Array.from(root.value?.querySelectorAll<HTMLElement>('[data-sample-path]') || []) }
@@ -218,22 +249,22 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="panel samples-panel" ref="root" tabindex="0" :style="{'--sample-size': thumbnailSize+'px'}">
+  <section class="panel samples-panel" ref="root" tabindex="0" :style="{'--sample-size': preferences.thumbnailSize+'px'}">
     <header class="samples-toolbar">
       <h2>样例</h2>
       <span class="sample-count">{{ images.length }} 张</span>
       <input v-model="filter" type="search" placeholder="搜索文件名或轮次…" aria-label="筛选样例" />
-      <select v-model="sort" aria-label="样例排列顺序">
-        <option value="custom">默认 / 手动顺序</option>
+      <select v-model="preferences.sort" aria-label="样例排列顺序">
+        <option value="custom">手动顺序</option>
         <option value="newest">最新优先</option>
         <option value="oldest">最早优先</option>
       </select>
-      <label class="sample-density">缩略图<input v-model.number="thumbnailSize" type="range" min="90" max="210" aria-label="缩略图尺寸" /></label>
-      <button type="button" class="button" :aria-pressed="horizontal" aria-label="组内图片横向排布" @click="horizontal = !horizontal">
-        组内图片 · {{ horizontal ? '横向' : '纵向' }}
+      <label class="sample-density">缩略图<input v-model.number="preferences.thumbnailSize" type="range" min="90" max="210" aria-label="缩略图尺寸" /></label>
+      <button type="button" class="button" :aria-pressed="preferences.horizontal" aria-label="组内图片横向排布" @click="preferences.horizontal = !preferences.horizontal">
+        组内图片 · {{ preferences.horizontal ? '横向' : '纵向' }}
       </button>
-      <button type="button" class="button" :aria-pressed="groupsHorizontal" aria-label="Prompt 分组横向排布" @click="groupsHorizontal = !groupsHorizontal">
-        Prompt 分组 · {{ groupsHorizontal ? '横向' : '纵向' }}
+      <button type="button" class="button" :aria-pressed="preferences.groupsHorizontal" aria-label="Prompt 分组横向排布" @click="preferences.groupsHorizontal = !preferences.groupsHorizontal">
+        Prompt 分组 · {{ preferences.groupsHorizontal ? '横向' : '纵向' }}
       </button>
       <button class="button" :class="{active:selecting}" :aria-pressed="selecting" @click="selecting = !selecting">多选</button>
       <button class="button" :disabled="loading" @click="refresh">{{ loading ? '加载中…' : '刷新' }}</button>
@@ -242,12 +273,12 @@ onUnmounted(() => {
     <div v-if="selected.size || selecting" class="sample-selection-actions"><span>已选 {{ selected.size }} 张</span><button class="button" @click="selected = new Set(images.map(image => image.path))">全选可见图片</button><button class="button" @click="selected.clear()">清除选择</button><button v-if="selected.size" class="button" @click="remove([...selected])">删除选中 ({{ selected.size }})</button></div>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-if="!images.length && !loading" class="muted">{{ filter ? '没有匹配的样例。' : '暂无样例图片。' }}</p>
-    <div class="gallery sample-gallery-columns" :class="{'groups-horizontal': groupsHorizontal, 'single-prompt': visibleGroups.length === 1, horizontal, selecting}" @mousedown="boxStart">
+    <div class="gallery sample-gallery-columns" :class="{'groups-horizontal': preferences.groupsHorizontal, 'single-prompt': visibleGroups.length === 1, horizontal: preferences.horizontal, selecting}" @mousedown="boxStart">
       <section v-for="group in visibleGroups" :key="group.key" class="sample-group">
         <h3>{{ groupLabel(group.key) }} <span>{{ group.images.length }} 张</span></h3>
         <div class="sample-grid" @dragover.prevent @drop="drop($event,group.key)">
           <article v-for="image in group.images" :key="image.path" class="sample-card" :class="{ selected:selected.has(image.path), over:dragOver === image.path }" :data-sample-path="image.path" :title="image.name" tabindex="0" role="button" :aria-label="`查看 ${image.name}`" :aria-pressed="selected.has(image.path)" draggable="true" @click="clickImage($event,image)" @keydown.enter.stop.prevent="clickImage($event,image)" @keydown.space.stop.prevent="clickImage($event,image)" @dragstart="dragStart($event,image)" @dragover.stop.prevent="dragOver = image.path" @drop="drop($event,group.key,image)" @dragend="dragOver = ''; dragPaths = []">
-            <img :src="image.thumbnail || image.path" :alt="image.name" loading="lazy" decoding="async" draggable="false" @error="useOriginal($event,image)" /><span class="sample-caption">{{ imageLabel(image) }}</span><span v-if="selecting" class="selection-tick" aria-hidden="true">{{ selected.has(image.path) ? '✓' : '' }}</span><button class="delete-card" aria-label="删除图片" @click.stop="remove([image.path])" @keydown.stop>×</button>
+            <img :src="image.thumbnail || image.path" :alt="image.name" loading="lazy" decoding="async" draggable="false" @error="useOriginal($event,image)" /><span class="sample-caption">{{ imageLabel(image) }}</span><span v-if="selecting || selected.has(image.path)" class="selection-tick" aria-hidden="true">{{ selected.has(image.path) ? '✓' : '' }}</span><button class="delete-card" aria-label="删除图片" @click.stop="remove([image.path])" @keydown.stop>×</button>
           </article>
         </div>
       </section>
@@ -265,9 +296,10 @@ onUnmounted(() => {
 .single-prompt{grid-template-columns:minmax(0,1fr)}
 .sample-grid{columns:var(--sample-size);column-gap:5px;min-height:3rem}
 .horizontal .sample-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(0,min(100%,var(--sample-size))));align-items:start;gap:5px;columns:auto}
-.sample-card{max-width:var(--sample-size);position:relative;break-inside:avoid;border-radius:3px;overflow:hidden;background:var(--muted);cursor:pointer;margin-bottom:5px;line-height:0}
-.horizontal .sample-card{margin-bottom:0}.sample-card.selected{outline:3px solid var(--primary);outline-offset:-3px}.sample-card.over{outline:3px solid #fbbf24;outline-offset:-3px}
-.sample-card img{display:block;width:100%;aspect-ratio:1;object-fit:contain}
+.sample-card{max-width:var(--sample-size);position:relative;break-inside:avoid;overflow:hidden;cursor:pointer;margin-bottom:5px;line-height:0}
+.horizontal .sample-card{margin-bottom:0}
+.sample-card.over img{opacity:.65}
+.sample-card img{display:block;width:100%;height:auto;aspect-ratio:auto 1}
 .sample-caption{display:block;position:absolute;bottom:0;left:0;right:0;padding:16px 5px 4px;background:linear-gradient(transparent,#080c13e8);color:#fff;font-size:12px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}.selection-tick{position:absolute;top:5px;left:5px;width:20px;height:20px;border:1px solid #fff9;border-radius:3px;background:#10151fcc;color:#fff;line-height:18px;text-align:center;font-size:12px}.selected .selection-tick{background:#326cd4}.delete-card{position:absolute;right:4px;top:4px;background:#111c;color:white;border-radius:4px;width:28px;height:28px;font-size:18px;line-height:1;opacity:0}.sample-card:hover .delete-card,.sample-card:focus-within .delete-card{opacity:1}.sample-selection-box{position:fixed;pointer-events:none;z-index:1100;border:1px solid #60a5fa;background:#60a5fa33}
 @media(max-width:1000px){.samples-toolbar input[type=search]{width:170px}.sample-density{display:none}}
 @media(max-width:600px){.samples-panel{padding:8px}.samples-toolbar{gap:6px}.samples-toolbar input[type=search]{order:5;width:100%}.samples-toolbar select{max-width:130px}.sample-filters{gap:4px}.sample-help{margin-left:0}.sample-gallery-columns{--sample-group-min:calc((100% - 12px) / 2)}.sample-grid{column-gap:4px}.horizontal .sample-grid{gap:4px}.sample-card{margin-bottom:4px}.delete-card{opacity:1}}

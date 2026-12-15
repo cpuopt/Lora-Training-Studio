@@ -187,6 +187,7 @@ export const useEditorStore = defineStore('editor', () => {
     ++requestVersion; controller?.abort()
     name.value = null; config.value = {}; dataset.value = {}; prompts.value = []; logs.value = ''
     localStorage.removeItem('lastJob'); localStorage.removeItem(`prompt_transient_${target}`); localStorage.removeItem(`sample_order_${target}`)
+    localStorage.removeItem(`sample_preferences_${target}`)
     await loadJobs()
   }
   async function refreshStatus() {
