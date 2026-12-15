@@ -405,9 +405,6 @@ function setAlphaRatio(ratio: number) {
             </div>
 
             <div class="nt-sub-pair">
-              <div v-if="!isolated" class="nt-sub-check-cell">
-                <Field :object="n" field="network_train_unet_only" label="Train UNet Only" type="boolean" :fallback="true" />
-              </div>
               <div class="nt-sub-num-cell">
                 <Field :object="n" field="network_dropout" label="Network Dropout" type="number" :min="0" :max="isolated ? 0.999 : 1" :step="0.05" :fallback="0" />
               </div>

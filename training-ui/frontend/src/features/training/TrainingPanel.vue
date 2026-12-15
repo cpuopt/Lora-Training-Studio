@@ -16,7 +16,10 @@ const store = useEditorStore()
 provideFieldHelp('training')
 const rootEl = ref<HTMLElement | null>(null)
 const t = computed(() => section(store.config, 'training_arguments'))
+const n = computed(() => section(store.config, 'network_arguments'))
 const krea = computed(() => store.architecture === 'krea2')
+const canTrainUnetOnly = computed(() => store.architecture === 'anima' && !!n.value.network_module)
+const trainUnetOnly = computed(() => canTrainUnetOnly.value && (n.value.network_train_unet_only ?? true))
 const canUseMuon = computed(() => store.architecture === 'anima' && !store.config.network_arguments?.network_module)
 const muonEnabled = computed(() => canUseMuon.value && t.value.use_muon === true)
 watch(() => t.value.cache_text_encoder_variants, enabled => {
@@ -47,7 +50,7 @@ function checkpointChanged(event: Event) {
 const timelineParams = computed<TimelineParams>(() => ({
   architecture: store.architecture,
   learningRate: Number(t.value.learning_rate ?? 0.00005),
-  textEncoderLr: krea.value ? undefined : Number(t.value.text_encoder_lr ?? 0.00005),
+  textEncoderLr: krea.value || trainUnetOnly.value ? undefined : Number(t.value.text_encoder_lr ?? 0.00005),
   optimizerType: optimizer.value,
   scheduler: String(t.value.lr_scheduler ?? (krea.value ? 'constant' : 'cosine')),
   warmupUnit: !krea.value && t.value.lr_warmup_unit === 'epochs' ? 'epochs' : 'steps',
@@ -111,7 +114,8 @@ function focusField(field: string) {
         </div>
         <div class="tt-fields">
           <LearningRateControl :object="t" field="learning_rate" label="Learning Rate" :fallback="0.00005" />
-          <Field v-if="!krea" :object="t" field="text_encoder_lr" label="Text Encoder LR" type="number" :step="'any'" :fallback="0.00005" data-tt-field="text_encoder_lr" />
+          <Field v-if="canTrainUnetOnly" :object="n" field="network_train_unet_only" label="Train UNet Only" type="boolean" :fallback="true" data-tt-field="network_train_unet_only" />
+          <Field v-if="!krea" :object="t" field="text_encoder_lr" label="Text Encoder LR" type="number" :step="'any'" :fallback="0.00005" :disabled="trainUnetOnly" data-tt-field="text_encoder_lr" />
           <Field v-if="canUseMuon" :object="t" field="use_muon" label="Muon + AdamW（单 GPU）" type="boolean" data-tt-field="use_muon" />
           <label v-if="!muonEnabled" class="field" data-tt-field="optimizer_type"><span class="field-label-row">Optimizer<FieldHelp field="optimizer_type" label="Optimizer" /></span><select v-model="optimizer"><option v-for="name in (krea ? Krea2.OPTIMIZERS : optimizers)" :key="name">{{ name }}</option></select></label>
           <Field :object="t" field="lr_scheduler" label="LR Scheduler" type="select" :options="schedulers" fallback="cosine" data-tt-field="lr_scheduler" />

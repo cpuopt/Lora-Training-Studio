@@ -16,6 +16,47 @@ afterEach(() => {
 })
 
 describe('TrainingPanel redesigned controls', () => {
+  it('links Train UNet Only to the text encoder input and curve without discarding its LR', async () => {
+    const store = useEditorStore()
+    store.architecture = 'anima'
+    store.config = {
+      network_arguments: { network_module: 'networks.lora_anima' },
+      training_arguments: { learning_rate: 0.0001, text_encoder_lr: 0.00002 },
+    }
+    const before = JSON.stringify(store.config)
+    const w = mount(TrainingPanel)
+    wrappers.push(w)
+    const toggle = '[data-tt-field="network_train_unet_only"]'
+    const te = '[data-tt-field="text_encoder_lr"] input'
+    const curve = 'path[stroke-dasharray="4 3"]'
+    expect(JSON.stringify(store.config)).toBe(before)
+    expect(w.get(toggle).element.nextElementSibling?.getAttribute('data-tt-field')).toBe('text_encoder_lr')
+    expect(w.get(`${toggle} input`).element).toHaveProperty('checked', true)
+    expect(w.get(te).element).toHaveProperty('disabled', true)
+    expect(w.find(curve).exists()).toBe(false)
+    expect(w.find('[data-field-help="network_train_unet_only"]').exists()).toBe(true)
+
+    await w.get(`${toggle} input`).setValue(false)
+    expect(store.config.network_arguments.network_train_unet_only).toBe(false)
+    expect(w.get(te).element).toHaveProperty('disabled', false)
+    expect(w.find(curve).exists()).toBe(true)
+    await w.get(`${toggle} input`).setValue(true)
+    expect(w.get(te).element).toHaveProperty('disabled', true)
+    expect(w.find(curve).exists()).toBe(false)
+    expect(store.config.training_arguments.text_encoder_lr).toBe(0.00002)
+
+    delete store.config.network_arguments.network_module
+    await flushPromises()
+    expect(w.find(toggle).exists()).toBe(false)
+    expect(w.get(te).element).toHaveProperty('disabled', false)
+    expect(w.find(curve).exists()).toBe(true)
+    store.architecture = 'krea2'
+    await flushPromises()
+    expect(w.find(toggle).exists()).toBe(false)
+    expect(w.find(te).exists()).toBe(false)
+    expect(w.find(curve).exists()).toBe(false)
+  })
+
   it('offers Muon only for Anima full fine-tuning and preserves the previous optimizer', async () => {
     const store = useEditorStore()
     store.architecture = 'anima'

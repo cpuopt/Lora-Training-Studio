@@ -5,6 +5,7 @@ type Entry = [title: string, meaning: string, effect: string, ...notes: string[]
 // Descriptions follow this repository's trainer implementations and UI validators,
 // not generic guarantees about every PyTorch version or third-party backend.
 const training: Record<string, Entry> = {
+  network_train_unet_only: ['仅训练图像主干 Adapter', '限制适配器只作用于图像去噪主干。', '开启时禁用文本编码器学习率输入，并隐藏对应学习率曲线；关闭后恢复已有数值。', '在 Anima 中实际对应 DiT，UNet 是历史命名。', '不等于训练所有底模权重；开启文本输出缓存时不应同时训练文本编码器。'],
   learning_rate: ['学习率', '每次优化器更新的基础步幅。', '调节模型学习新概念的速度；过大可能不稳定，过小可能学不充分。', '与 Batch Size、梯度累积及训练步数共同影响训练；自适应优化器的学习率语义需按其实现理解。'],
   text_encoder_lr: ['文本编码器学习率', '为实际参与训练的文本编码器参数指定学习率。', '与图像主干学习率分开控制文本侧的更新。', '仅训练 DiT 或缓存文本输出、冻结文本编码器时，不会因此让文本编码器自动参与训练。'],
   optimizer_type: ['优化器', '根据梯度更新可训练参数的算法。', '影响显存占用、收敛方式及可接受的附加参数。', '8bit / Paged 实现需要对应依赖；不同优化器的 optimizer_args 不可直接混用。'],
