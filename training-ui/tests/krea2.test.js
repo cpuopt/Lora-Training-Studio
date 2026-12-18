@@ -46,7 +46,61 @@ for (const [label, mutate] of [
   ['unsafe output name', c => c.training_arguments.output_name = '../outside'],
   ['Adafactor arguments on AdamW', c => { c.training_arguments.optimizer_type = 'AdamW'; c.training_arguments.optimizer_args = ['relative_step=False']; }],
   ['Adafactor arguments on AdamW8bit', c => c.training_arguments.optimizer_args = ['scale_parameter=False']],
+  ['ConvRot INT8 combined with FP8', c => { c.training_arguments.convrot_int8 = true; }],
+  ['ConvRot INT8 bwd int8 without convrot_int8', c => { c.training_arguments.convrot_int8 = false; c.training_arguments.convrot_int8_bwd = 'int8'; }],
+  ['invalid ConvRot INT8 bwd mode', c => { c.training_arguments.fp8_base = false; c.training_arguments.fp8_scaled = false; c.training_arguments.convrot_int8 = true; c.training_arguments.convrot_int8_bwd = 'fp8'; }],
+  ['H2D-only without checkpointing', c => { c.training_arguments.gradient_checkpointing = false; c.training_arguments.block_swap_h2d_only = true; }],
+  ['zero block swap ring size', c => { c.training_arguments.block_swap_ring_size = 0; }],
+  ['non-inductor compile with non-default mode', c => { c.training_arguments.compile = true; c.training_arguments.compile_backend = 'eager'; c.training_arguments.compile_mode = 'max-autotune'; }],
+  ['zero compile cache size limit', c => { c.training_arguments.compile_cache_size_limit = 0; }],
 ]) test(`Krea 2 rejects ${label}`, () => { const c = K.defaults(); mutate(c); assert.throws(() => K.validate(c)); });
+
+test('Krea 2 optimization options default safely and propagate to training & generation', t => {
+  const f = fixture(t);
+  const config = K.defaults();
+  assert.equal(config.training_arguments.use_pinned_memory_for_block_swap, false);
+  assert.equal(config.training_arguments.block_swap_h2d_only, true);
+  assert.equal(config.training_arguments.block_swap_ring_size, 2);
+  assert.equal(config.training_arguments.convrot_int8, false);
+  assert.equal(config.training_arguments.convrot_int8_bwd, 'bf16');
+
+  config.training_arguments.fp8_base = false;
+  config.training_arguments.fp8_scaled = false;
+  config.training_arguments.convrot_int8 = true;
+  config.training_arguments.convrot_int8_bwd = 'int8';
+  config.training_arguments.block_swap_ring_size = 1;
+  config.training_arguments.use_pinned_memory_for_block_swap = true;
+  config.training_arguments.compile = true;
+  config.training_arguments.compile_backend = 'inductor';
+  config.training_arguments.compile_mode = 'max-autotune-no-cudagraphs';
+  config.training_arguments.compile_dynamic = 'false';
+  config.training_arguments.compile_fullgraph = true;
+  config.training_arguments.compile_cache_size_limit = 64;
+  config.training_arguments.cuda_allow_tf32 = true;
+  config.training_arguments.cuda_cudnn_benchmark = true;
+
+  B.prepareTraining(config, f.dataset, f.root, f.global, x => x, { skipPreflight: true });
+  const merged = TOML.parse(fs.readFileSync(path.join(f.root, '_krea2_config.toml'), 'utf8'));
+  assert.equal(merged.convrot_int8, true);
+  assert.equal(merged.convrot_int8_bwd, 'int8');
+  assert.equal(merged.block_swap_h2d_only, true);
+  assert.equal(merged.block_swap_ring_size, 1);
+  assert.equal(merged.use_pinned_memory_for_block_swap, true);
+  assert.equal(merged.compile, true);
+  assert.equal(merged.compile_backend, 'inductor');
+  assert.equal(merged.compile_mode, 'max-autotune-no-cudagraphs');
+  assert.equal(merged.compile_dynamic, 'false');
+  assert.equal(merged.compile_fullgraph, true);
+  assert.equal(merged.compile_cache_size_limit, 64);
+  assert.equal(merged.cuda_allow_tf32, true);
+  assert.equal(merged.cuda_cudnn_benchmark, true);
+
+  const gen = B.prepareGeneration(config, f.root, f.global, {}, x => x, { skipPreflight: true });
+  const args = gen.stages[0].args;
+  assert.ok(args.includes('--block_swap_h2d_only'));
+  assert.equal(args[args.indexOf('--block_swap_ring_size') + 1], '1');
+  assert.ok(args.includes('--use_pinned_memory_for_block_swap'));
+});
 
 test('native dropout and LoRA+ arguments survive config round-trip', () => {
   const c = K.defaults(); c.network_arguments.network_args = ['rank_dropout=0.1','module_dropout=0.1','loraplus_lr_ratio=16', "include_patterns=['.*attn.*']"];

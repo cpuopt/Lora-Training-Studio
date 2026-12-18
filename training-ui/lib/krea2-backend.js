@@ -39,7 +39,7 @@ function checkModels(rt, generation = false, base = 'turbo') {
 }
 function preflightStage(config) {
   const attention = config.training_arguments.flash_attn ? 'import flash_attn' : config.training_arguments.xformers ? 'import xformers' : '';
-  const compiler = config.training_arguments.compile ? 'import triton' : '';
+  const compiler = config.training_arguments.compile && (config.training_arguments.compile_backend ?? 'inductor') === 'inductor' ? 'import triton' : '';
   const script = `import torch, accelerate, diffusers, safetensors, tensorboard\nfrom pathlib import Path\nfrom transformers import Qwen3VLModel\nimport musubi_tuner.krea2_train_network as trainer\nassert Path(trainer.__file__).resolve().is_relative_to(Path(${JSON.stringify(VENDOR)}).resolve()), 'Reinstall the pinned local Musubi backend'\n${attention}\n${compiler}\nassert torch.cuda.is_available(), 'CUDA is unavailable'\nassert torch.cuda.is_bf16_supported(), 'GPU does not support bf16'\nprint('Krea 2 environment ready')`;
   return { phase: 'preflight', args: ['-c', script], timeout: 60000,
     errorPrefix: 'Krea 2 environment check failed. Run setup_krea2 first.' };
@@ -202,6 +202,13 @@ function prepareGeneration(config, jobPath, global, request, nativePath = x => x
   if (base === 'turbo') args.push('--mu', '1.15');
   if (config.training_arguments.fp8_scaled) args.push('--fp8_scaled');
   if (config.training_arguments.split_attn) args.push('--split_attn');
+  if (config.training_arguments.blocks_to_swap) {
+    if (config.training_arguments.use_pinned_memory_for_block_swap) args.push('--use_pinned_memory_for_block_swap');
+    if (config.training_arguments.block_swap_h2d_only) {
+      args.push('--block_swap_h2d_only');
+      if (config.training_arguments.block_swap_ring_size) args.push('--block_swap_ring_size', String(config.training_arguments.block_swap_ring_size));
+    }
+  }
   if (request.network_weights) {
     const file = nativePath(request.network_weights); fileIdentity(file);
     const multiplier = request.network_mul ?? 1;

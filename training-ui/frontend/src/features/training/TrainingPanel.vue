@@ -35,7 +35,28 @@ const weightDecay = computed({ get: () => argumentValue(t.value.optimizer_args, 
 const decouple = computed({ get: () => !/^false$/i.test(argumentValue(t.value.optimizer_args, 'decouple') ?? 'true'), set: value => { t.value.optimizer_args = replaceArgument(t.value.optimizer_args, 'decouple', value ? 'True' : 'False') } })
 const offload = computed({ get: () => activationOffload(t.value, krea.value), set: value => setActivationOffload(t.value, value, krea.value) })
 const attention = computed({ get: () => t.value.flash_attn ? 'flash' : t.value.xformers ? 'xformers' : 'sdpa', set: value => { t.value.sdpa = value === 'sdpa'; t.value.flash_attn = value === 'flash'; t.value.xformers = value === 'xformers' } })
-const fp8 = computed({ get: () => !!t.value.fp8_scaled, set: value => { t.value.fp8_base = t.value.fp8_scaled = value } })
+const fp8 = computed({
+  get: () => !!t.value.fp8_scaled,
+  set: value => {
+    t.value.fp8_base = t.value.fp8_scaled = value
+    if (value) {
+      t.value.convrot_int8 = false
+      t.value.convrot_int8_bwd = 'bf16'
+    }
+  },
+})
+const convrot = computed({
+  get: () => !!t.value.convrot_int8,
+  set: value => {
+    t.value.convrot_int8 = value
+    if (value) {
+      t.value.fp8_base = false
+      t.value.fp8_scaled = false
+    } else {
+      t.value.convrot_int8_bwd = 'bf16'
+    }
+  },
+})
 const multi = computed(() => (String(store.config.gpu_ids || '').trim() ? String(store.config.gpu_ids).split(',').filter(Boolean).length : store.gpus.length) > 1)
 const fsdp = computed(() => !krea.value && multi.value && ['fsdp','fsdp2'].includes(parallelMode(t.value)))
 const compileLocked = computed(() => !krea.value && (t.value.use_cuda_direct || (multi.value && parallelMode(t.value) === 'tp_sp')))
@@ -44,7 +65,10 @@ const schedulers = ['cosine','constant','linear','cosine_with_restarts','cosine_
 
 function checkpointChanged(event: Event) {
   t.value.gradient_checkpointing = (event.target as HTMLInputElement).checked
-  if (!t.value.gradient_checkpointing) setActivationOffload(t.value, 'none', krea.value)
+  if (!t.value.gradient_checkpointing) {
+    setActivationOffload(t.value, 'none', krea.value)
+    if (krea.value) t.value.block_swap_h2d_only = false
+  }
 }
 
 const timelineParams = computed<TimelineParams>(() => ({
@@ -164,7 +188,9 @@ function focusField(field: string) {
             <span class="tt-col-meta">RAW</span>
           </div>
           <div class="tt-fields">
-            <label class="field field-check" data-tt-field="fp8_scaled"><span><input v-model="fp8" type="checkbox" /> Dynamic Scaled FP8 <FieldHelp field="fp8_scaled" label="Dynamic Scaled FP8" /></span><small class="muted">使用原始 bf16 模型文件。</small></label>
+            <label class="field field-check" data-tt-field="fp8_scaled"><span><input v-model="fp8" type="checkbox" /> Dynamic Scaled FP8 <FieldHelp field="fp8_scaled" label="Dynamic Scaled FP8" /></span><small class="muted">使用原始 bf16 模型文件；与 ConvRot INT8 互斥。</small></label>
+            <label class="field field-check" data-tt-field="convrot_int8"><span><input v-model="convrot" type="checkbox" /> DiT ConvRot INT8 <FieldHelp field="convrot_int8" label="DiT ConvRot INT8" /></span><small class="muted">同等显存减半，Triton 融合 INT8 GEMM 通常快于 FP8；与 Dynamic Scaled FP8 互斥。</small></label>
+            <Field v-if="t.convrot_int8" :object="t" field="convrot_int8_bwd" label="ConvRot INT8 Backward" type="select" :options="Krea2.CONVROT_BWD_MODES" fallback="bf16" data-tt-field="convrot_int8_bwd" />
             <label class="field" data-tt-field="attention"><span class="field-label-row">Attention<FieldHelp field="attention" label="Attention" /></span><select v-model="attention"><option value="sdpa">SDPA</option><option value="flash">FlashAttention</option><option value="xformers">xformers</option></select></label>
             <Field :object="t" field="split_attn" label="Split Attention" type="boolean" :fallback="false" data-tt-field="split_attn" />
             <Field :object="model" field="text_encoder_batch_size" label="Text Encoder Cache Batch" type="number" :min="1" :fallback="1" data-tt-field="text_encoder_batch_size" />
@@ -185,9 +211,25 @@ function focusField(field: string) {
           <Field :object="t" field="persistent_data_loader_workers" label="Persistent DataLoader Workers" type="boolean" :fallback="true" :disabled="t.max_data_loader_n_workers === 0" data-tt-field="persistent_data_loader_workers" />
           <label class="field field-check" data-tt-field="gradient_checkpointing"><span><input type="checkbox" :checked="t.gradient_checkpointing ?? true" @change="checkpointChanged" /> Gradient Checkpointing <FieldHelp field="gradient_checkpointing" label="Gradient Checkpointing" /></span><small class="muted">以计算换显存；关闭时一并关闭 activation offload。</small></label>
           <Field v-if="!krea" :object="t" field="flash_attn" label="Flash Attention" type="boolean" :fallback="false" help="需要安装 flash-attn。" data-tt-field="flash_attn" />
-          <Field :object="t" :field="krea ? 'compile' : 'torch_compile'" label="Torch Compile" type="boolean" :fallback="false" :disabled="compileLocked" :help="krea ? '首次编译较慢；需匹配的编译依赖，与卸载、FP8 组合请实测。' : '首次编译较慢；CUDA Direct 与 TP/SP 模式不可使用。'" :data-tt-field="krea ? 'compile' : 'torch_compile'" />
+          <Field :object="t" :field="krea ? 'compile' : 'torch_compile'" label="Torch Compile" type="boolean" :fallback="false" :disabled="compileLocked" :help="krea ? '首次编译较慢；需匹配的编译依赖，与卸载、FP8/ConvRot 组合请实测。' : '首次编译较慢；CUDA Direct 与 TP/SP 模式不可使用。'" :data-tt-field="krea ? 'compile' : 'torch_compile'" />
+          <template v-if="krea && t.compile">
+            <Field :object="t" field="compile_backend" label="Compile Backend" type="select" :options="Krea2.COMPILE_BACKENDS" fallback="inductor" data-tt-field="compile_backend" />
+            <Field :object="t" field="compile_mode" label="Compile Mode" type="select" :options="Krea2.COMPILE_MODES" fallback="default" data-tt-field="compile_mode" />
+            <Field :object="t" field="compile_dynamic" label="Compile Dynamic Shapes" type="select" :options="Krea2.COMPILE_DYNAMIC" fallback="auto" data-tt-field="compile_dynamic" />
+            <Field :object="t" field="compile_cache_size_limit" label="Compile Cache Size Limit" type="number" :min="1" :fallback="32" data-tt-field="compile_cache_size_limit" />
+            <Field :object="t" field="compile_fullgraph" label="Compile Fullgraph（高级）" type="boolean" :fallback="false" data-tt-field="compile_fullgraph" />
+          </template>
+          <template v-if="krea">
+            <Field :object="t" field="cuda_allow_tf32" label="CUDA Allow TF32" type="boolean" :fallback="false" data-tt-field="cuda_allow_tf32" />
+            <Field :object="t" field="cuda_cudnn_benchmark" label="CUDA cuDNN Benchmark" type="boolean" :fallback="false" data-tt-field="cuda_cudnn_benchmark" />
+          </template>
           <Field v-if="!krea" :object="t" field="lowram" label="Low RAM Optimization" type="boolean" :fallback="false" data-tt-field="lowram" />
           <Field :object="t" field="blocks_to_swap" label="Blocks to Swap" type="number" :min="0" :max="26" :fallback="0" :disabled="fsdp || (!krea && offload !== 'none')" data-tt-field="blocks_to_swap" />
+          <template v-if="krea">
+            <Field :object="t" field="block_swap_h2d_only" label="H2D-only Block Swap" type="boolean" :fallback="false" :disabled="!t.gradient_checkpointing" data-tt-field="block_swap_h2d_only" />
+            <Field v-if="t.block_swap_h2d_only" :object="t" field="block_swap_ring_size" label="Block Swap Ring Size" type="number" :min="1" :fallback="2" data-tt-field="block_swap_ring_size" />
+            <Field :object="t" field="use_pinned_memory_for_block_swap" label="Pinned Block Swap Memory" type="boolean" :fallback="false" data-tt-field="use_pinned_memory_for_block_swap" />
+          </template>
           <label class="field" data-tt-field="activation_offload"><span class="field-label-row">Activation Offload<FieldHelp field="activation_offload" label="Activation Offload" /></span><select v-model="offload" :disabled="fsdp"><option value="none">None</option><option value="cpu">CPU Offload</option><option v-if="!krea" value="unsloth">Unsloth Offload</option></select><small class="muted">需要 Gradient Checkpointing；Anima 与手动 Block Swap 互斥。</small></label>
         </div>
       </section>

@@ -10,7 +10,10 @@
     'lr_scheduler', 'lr_scheduler_num_cycles', 'lr_scheduler_min_lr_ratio', 'lr_warmup_steps', 'mixed_precision',
     'save_precision', 'max_data_loader_n_workers', 'persistent_data_loader_workers', 'gradient_accumulation_steps',
     'max_grad_norm', 'gradient_checkpointing', 'gradient_checkpointing_cpu_offload', 'blocks_to_swap',
-    'seed', 'log_with', 'compile', 'sdpa', 'flash_attn', 'xformers', 'split_attn', 'fp8_base', 'fp8_scaled'];
+    'block_swap_h2d_only', 'block_swap_ring_size', 'use_pinned_memory_for_block_swap',
+    'seed', 'log_with', 'compile', 'compile_backend', 'compile_mode', 'compile_dynamic', 'compile_fullgraph',
+    'compile_cache_size_limit', 'cuda_allow_tf32', 'cuda_cudnn_benchmark',
+    'sdpa', 'flash_attn', 'xformers', 'split_attn', 'fp8_base', 'fp8_scaled', 'convrot_int8', 'convrot_int8_bwd'];
   const NETWORK_KEYS = ['network_module', 'network_dim', 'network_alpha', 'network_dropout', 'network_args',
     'network_weights', 'resume', 'auto_resume_last_state'];
   const MODEL_KEYS = ['timestep_sampling', 'discrete_flow_shift', 'weighting_scheme', 'vae_batch_size', 'text_encoder_batch_size'];
@@ -19,6 +22,10 @@
   const OPTIMIZERS = ['AdamW', 'AdamW8bit', 'Adafactor'];
   const SCHEDULERS = ['constant', 'linear', 'cosine', 'cosine_with_restarts', 'cosine_with_min_lr', 'polynomial'];
   const TIMESTEPS = ['krea2_shift', 'shift', 'sigmoid', 'uniform', 'sigma'];
+  const COMPILE_BACKENDS = ['inductor', 'eager', 'aot_eager'];
+  const COMPILE_MODES = ['default', 'reduce-overhead', 'max-autotune', 'max-autotune-no-cudagraphs'];
+  const COMPILE_DYNAMIC = ['auto', 'true', 'false'];
+  const CONVROT_BWD_MODES = ['bf16', 'int8'];
   const pick = (object, keys) => Object.fromEntries(keys.filter(k => object[k] !== undefined).map(k => [k, object[k]]));
   function architecture(config) {
     return config.architecture || (config.network_arguments?.network_module === MODULE || config.krea2_arguments ? 'krea2' :
@@ -31,7 +38,10 @@
       lr_scheduler: 'constant', lr_warmup_steps: 0, mixed_precision: 'bf16', save_precision: 'bf16',
       gradient_checkpointing: true, gradient_accumulation_steps: 1, max_grad_norm: 1,
       max_data_loader_n_workers: 2, persistent_data_loader_workers: true, seed: 42,
-      log_with: 'tensorboard', sdpa: true, fp8_base: true, fp8_scaled: true, blocks_to_swap: 26,
+      log_with: 'tensorboard', sdpa: true, fp8_base: true, fp8_scaled: true, convrot_int8: false, convrot_int8_bwd: 'bf16',
+      blocks_to_swap: 26, block_swap_h2d_only: true, block_swap_ring_size: 2, use_pinned_memory_for_block_swap: false,
+      compile: false, compile_backend: 'inductor', compile_mode: 'default', compile_dynamic: 'auto',
+      compile_fullgraph: false, compile_cache_size_limit: 32, cuda_allow_tf32: false, cuda_cudnn_benchmark: false,
     }, network_arguments: { network_module: MODULE, network_dim: 32, network_alpha: 32 },
     krea2_arguments: { timestep_sampling: 'krea2_shift', weighting_scheme: 'none', discrete_flow_shift: 2.5,
       vae_batch_size: 1, text_encoder_batch_size: 1 } };
@@ -56,7 +66,9 @@
     if (architecture(config) !== 'krea2') throw Error('Expected Krea 2 architecture');
     const t = config.training_arguments || {}, n = config.network_arguments || {}, k = config.krea2_arguments || {};
     assertKeys(t, TRAIN_KEYS, 'training_arguments'); assertKeys(n, NETWORK_KEYS, 'network_arguments'); assertKeys(k, MODEL_KEYS, 'krea2_arguments');
-    for (const key of ['gradient_checkpointing', 'gradient_checkpointing_cpu_offload', 'persistent_data_loader_workers', 'compile', 'sdpa', 'flash_attn', 'xformers', 'split_attn', 'fp8_base', 'fp8_scaled']) {
+    for (const key of ['gradient_checkpointing', 'gradient_checkpointing_cpu_offload', 'persistent_data_loader_workers',
+      'block_swap_h2d_only', 'use_pinned_memory_for_block_swap', 'compile', 'compile_fullgraph', 'cuda_allow_tf32',
+      'cuda_cudnn_benchmark', 'sdpa', 'flash_attn', 'xformers', 'split_attn', 'fp8_base', 'fp8_scaled', 'convrot_int8']) {
       if (t[key] !== undefined && typeof t[key] !== 'boolean') throw Error(`${key}: expected boolean`);
     }
     if (typeof t.output_name !== 'string' || !t.output_name.trim() || /[\\/]/.test(t.output_name) || /^\.{1,2}$/.test(t.output_name)) throw Error('Invalid output name');
@@ -71,15 +83,27 @@
     if (k.weighting_scheme !== 'none') throw Error('Krea 2 v1 uses weighting_scheme=none');
     number(t.learning_rate, 'learning_rate', Number.EPSILON);
     number(t.blocks_to_swap ?? 0, 'blocks_to_swap', 0, 26, true);
+    if (t.block_swap_ring_size !== undefined) number(t.block_swap_ring_size, 'block_swap_ring_size', 1, Infinity, true);
+    if (t.block_swap_h2d_only && !t.gradient_checkpointing) throw Error('H2D-only block swap requires gradient checkpointing');
     for (const key of ['max_train_epochs','max_train_steps','save_every_n_epochs','save_every_n_steps', 'sample_every_n_epochs','sample_every_n_steps','gradient_accumulation_steps']) {
       if (t[key] !== undefined) number(t[key], key, 1, Infinity, true);
     }
     if (!t.max_train_epochs && !t.max_train_steps) throw Error('Training duration is required');
     number(t.max_data_loader_n_workers ?? 0, 'workers', 0, Infinity, true);
     if (t.persistent_data_loader_workers && !t.max_data_loader_n_workers) throw Error('Persistent workers require workers > 0');
-    if (t.fp8_base !== t.fp8_scaled) throw Error('Krea 2 FP8 requires fp8_base and fp8_scaled together');
+    if (Boolean(t.fp8_base) !== Boolean(t.fp8_scaled)) throw Error('Krea 2 FP8 requires fp8_base and fp8_scaled together');
+    if (t.convrot_int8 && (t.fp8_base || t.fp8_scaled)) throw Error('ConvRot INT8 cannot be combined with FP8');
+    if (t.convrot_int8_bwd !== undefined && !CONVROT_BWD_MODES.includes(t.convrot_int8_bwd)) throw Error('Unsupported ConvRot INT8 backward mode');
+    if (t.convrot_int8_bwd === 'int8' && !t.convrot_int8) throw Error('ConvRot INT8 backward mode int8 requires convrot_int8');
     if (t.gradient_checkpointing_cpu_offload && !t.gradient_checkpointing) throw Error('CPU activation offload requires gradient checkpointing');
     if ([t.sdpa, t.flash_attn, t.xformers].filter(Boolean).length !== 1) throw Error('Choose exactly one attention backend');
+    for (const [key, values] of [['compile_backend', COMPILE_BACKENDS], ['compile_mode', COMPILE_MODES], ['compile_dynamic', COMPILE_DYNAMIC]]) {
+      if (t[key] !== undefined && !values.includes(t[key])) throw Error(`Unsupported Krea 2 ${key}`);
+    }
+    if (t.compile_cache_size_limit !== undefined) number(t.compile_cache_size_limit, 'compile_cache_size_limit', 1, Infinity, true);
+    if (t.compile && (t.compile_backend ?? 'inductor') !== 'inductor' && (t.compile_mode ?? 'default') !== 'default') {
+      throw Error('Non-Inductor compile backend requires default compile_mode');
+    }
     const ids = String(config.gpu_ids || '').trim();
     if (ids && !/^\d+$/.test(ids)) throw Error('Krea 2 v1 supports exactly one GPU');
     if (n.network_args !== undefined && !Array.isArray(n.network_args)) throw Error('network_args must be an array');
@@ -131,5 +155,6 @@
     return dataset;
   }
   return { MODULE, LOKR_MODULE, TRAIN_KEYS, NETWORK_KEYS, MODEL_KEYS, ARG_KEYS, LOKR_ARG_KEYS, OPTIMIZERS, SCHEDULERS, TIMESTEPS,
+    COMPILE_BACKENDS, COMPILE_MODES, COMPILE_DYNAMIC, CONVROT_BWD_MODES,
     pick, architecture, defaults, datasetDefaults, validate, validateDataset };
 });
