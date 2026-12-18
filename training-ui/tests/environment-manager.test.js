@@ -38,10 +38,25 @@ test('optional Triton uses managed logging without activating another environmen
   assert.equal(f.getConfig().anima_lumina_venv_path,undefined);
   assert.equal(task.report.triton.gpu_compile_verified,true);
 });
+test('optional Triton also supports Krea 2 with its selected CUDA profile', {skip:process.platform!=='win32'}, async t => {
+  const f=fixture(t),task=f.manager.start('krea2','install-triton',{cuda:'cu130'});
+  const args=f.children[0].args;
+  assert.ok(args.includes('install-triton'));
+  assert.ok(args.includes('krea2'));
+  assert.equal(args[args.indexOf('--cuda')+1],'cu130');
+  const report={id:'krea2',path:path.join(f.root,'venv-krea2'),dependencies:true,triton:{gpu_compile_verified:true}};
+  fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify(report));
+  f.children[0].child.emit('close',0);await flush();
+  assert.equal(task.status,'completed');
+  assert.equal(f.getConfig().krea2_venv_path,undefined);
+  assert.equal(task.report.triton.gpu_compile_verified,true);
+});
 test('optional Triton rejects other environments and busy training', {skip:process.platform!=='win32'}, t => {
   const f=fixture(t,{isBusy:()=>true});
-  assert.throws(()=>f.manager.start('krea2','install-triton'),/Anima/);
+  assert.throws(()=>f.manager.start('moss','install-triton'),/Anima \/ Lumina or Krea 2/);
+  assert.throws(()=>f.manager.start('main','install-triton'),/Anima \/ Lumina or Krea 2/);
   assert.throws(()=>f.manager.start('anima-lumina','install-triton'),/Stop training/);
+  assert.throws(()=>f.manager.start('krea2','install-triton'),/Stop training/);
   assert.equal(f.children.length,0);
 });
 

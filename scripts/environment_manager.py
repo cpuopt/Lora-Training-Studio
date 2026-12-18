@@ -149,6 +149,24 @@ def check_triton():
     return result
 
 
+def verify_triton_gpu_compile(env_id):
+    """Run a lightweight inductor GPU compile smoke test; never raises."""
+    try:
+        import torch
+        if env_id == 'krea2':
+            from musubi_tuner.modules.convrot_int8_kernels import HAS_TRITON
+            if not HAS_TRITON:
+                return False, 'ConvRot INT8 Triton kernel import failed'
+        x = torch.randn(1024, device='cuda')
+        fn = torch.compile(lambda t: torch.sin(t) + t * 2, backend='inductor')
+        y = fn(x)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y, torch.sin(x) + x * 2)
+        return True, None
+    except Exception as exc:
+        return False, f'{type(exc).__name__}: {exc}'
+
+
 def check(env_id, directory, cuda='cu128'):
     """Invoked WITH the target interpreter; no model files are downloaded."""
     result = {'id': env_id, 'path': str(directory), 'python': sys.version.split()[0],
@@ -204,6 +222,11 @@ def check(env_id, directory, cuda='cu128'):
             elif env_id == 'moss':
                 # The vendor's 'library' must not be shadowed by the Anima package.
                 run([sys.executable, ROOT / 'scripts/moss_runtime.py', 'check'], cwd=ROOT / 'vendor/sd-scripts')
+            if result['cuda'] and result.get('triton', {}).get('status') == 'importable':
+                ok, err = verify_triton_gpu_compile(env_id)
+                result['triton']['gpu_compile_verified'] = ok
+                if err:
+                    result['triton']['gpu_compile_error'] = err
     except Exception as exc:
         result['errors'].append(str(exc))
     result['dependencies'] = not result['errors']
@@ -216,7 +239,7 @@ def inspect(env_id, directory, cuda='cu128'):
     if not executable.is_file():
         return {'id': env_id, 'path': str(directory), 'status': 'missing', 'dependencies': False, 'versions': {}, 'errors': []}
     command = [str(executable), '-u', str(Path(__file__).resolve()), 'probe', env_id, '--target', str(directory), '--cuda', cuda]
-    child = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
+    child = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180)
     for line in reversed(child.stdout.splitlines()):
         if line.startswith('ENVIRONMENT_RESULT '):
             return json.loads(line.partition(' ')[2])
@@ -253,19 +276,36 @@ def activate(env_id, report):
     os.replace(tmp, CONFIG)
 
 
-def install_triton(env_id):
-    """Add optional Triton to the configured, idle Anima environment only."""
-    if env_id != 'anima-lumina' or sys.platform != 'win32':
-        raise RuntimeError('triton-windows installation requires Anima / Lumina on Windows')
+TRITON_INSTALL_ENVS = ('anima-lumina', 'krea2')
+TRITON_WINDOWS_SPECS = {
+    '2.6': 'triton-windows>=3.2,<3.3',
+    '2.7': 'triton-windows>=3.3,<3.4',
+    '2.8': 'triton-windows>=3.4,<3.5',
+    '2.9': 'triton-windows>=3.5,<3.6',
+    '2.10': 'triton-windows>=3.6,<3.7',
+    '2.11': 'triton-windows>=3.6,<3.7',
+    '2.12': 'triton-windows>=3.7,<3.8',
+}
+
+
+def triton_windows_spec(torch_version):
+    match = re.match(r'^(\d+\.\d+)\.', str(torch_version or ''))
+    return TRITON_WINDOWS_SPECS.get(match.group(1)) if match else None
+
+
+def install_triton(env_id, cuda='cu128'):
+    """Add optional Triton to a configured, idle Windows training environment."""
+    if env_id not in TRITON_INSTALL_ENVS or sys.platform != 'win32':
+        raise RuntimeError('triton-windows installation requires Anima / Lumina or Krea 2 on Windows')
     target = current(env_id)
-    report = inspect(env_id, target)
+    report = inspect(env_id, target, cuda)
     if not report['dependencies'] or not report.get('cuda'):
-        raise RuntimeError('Verify the Anima / Lumina environment and CUDA before installing Triton')
-    # This environment is pinned to torch 2.7; fail explicitly after future upgrades
-    # rather than installing an incompatible Triton minor version.
+        raise RuntimeError(f'Verify the {env_id} environment and CUDA before installing Triton')
     torch_version = report['versions'].get('torch', '')
-    if not re.match(r'^2\.7\.', torch_version):
-        raise RuntimeError(f'No verified Triton version for PyTorch {torch_version}; expected 2.7.x')
+    spec = triton_windows_spec(torch_version)
+    if not spec:
+        supported = ', '.join(f'{v}.x' for v in TRITON_WINDOWS_SPECS)
+        raise RuntimeError(f'No verified Triton version for PyTorch {torch_version}; expected one of: {supported}')
     if 'triton' in report.get('triton', {}).get('distributions', {}):
         raise RuntimeError('A conflicting triton distribution exists; remove it before installing triton-windows')
     executable = python_at(target)
@@ -273,13 +313,19 @@ def install_triton(env_id):
     env.pop('PYTHONPATH', None)
     env.pop('VIRTUAL_ENV', None)
     env.update(UV_CACHE_DIR=str(CACHE), PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
-    print(f'Installing triton-windows 3.3 for PyTorch {torch_version} into {target}', flush=True)
+    print(f'Installing {spec} for PyTorch {torch_version} into {target}', flush=True)
     run([python_at(current('main')), '-m', 'uv', 'pip', 'install', '--python', executable,
-         '--no-deps', '--upgrade', 'triton-windows>=3.3,<3.4'], env=env)
+         '--no-deps', '--upgrade', spec], env=env)
     print('Verifying Triton GPU compilation (first compilation may take a while)...', flush=True)
-    smoke = '''import torch, triton
+    extra_check = (
+        "from musubi_tuner.modules.convrot_int8_kernels import HAS_TRITON\n"
+        "assert HAS_TRITON, 'ConvRot INT8 Triton kernel import failed'\n"
+        "print('ConvRot INT8 Triton kernel available', flush=True)\n"
+        if env_id == 'krea2' else ''
+    )
+    smoke = f'''import torch, triton
 print('Triton:', triton.__version__, flush=True)
-x = torch.randn(1024, device='cuda')
+{extra_check}x = torch.randn(1024, device='cuda')
 f = torch.compile(lambda x: torch.sin(x) + x * 2, backend='inductor')
 y = f(x)
 torch.cuda.synchronize()
@@ -287,7 +333,7 @@ torch.testing.assert_close(y, torch.sin(x) + x * 2)
 print('Triton GPU compilation passed', flush=True)
 '''
     run([executable, '-u', '-c', smoke], env=env, timeout=180)
-    report = inspect(env_id, target)
+    report = inspect(env_id, target, cuda)
     if not report['dependencies'] or report.get('triton', {}).get('status') != 'importable':
         raise RuntimeError('Environment verification failed after installing Triton')
     report['triton']['gpu_compile_verified'] = True
@@ -394,7 +440,7 @@ def main():
                     raise RuntimeError('UI training/generation is active; stop it before CLI environment changes')
         with operation_lock():
             if args.action == 'install-triton':
-                report = install_triton(args.id)
+                report = install_triton(args.id, args.cuda)
             elif args.action == 'activate':
                 report = json.loads(args.report.read_text('utf-8'))
                 actual = inspect(args.id, Path(report['path']), report.get('cuda_profile', 'cu128'))

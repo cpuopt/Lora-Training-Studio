@@ -109,7 +109,7 @@ class EnvironmentManager {
   }
   start(id, action, body = {}) {
     if (!Object.hasOwn(DEFINITIONS, id) || !['check', 'install', 'install-triton'].includes(action)) throw Error('Unknown environment or action');
-    if (action === 'install-triton' && (id !== 'anima-lumina' || process.platform !== 'win32')) throw Error('Triton installation requires Anima / Lumina on Windows');
+    if (action === 'install-triton' && (!['anima-lumina', 'krea2'].includes(id) || process.platform !== 'win32')) throw Error('Triton installation requires Anima / Lumina or Krea 2 on Windows');
     if (Object.keys(body).some(k => k !== 'cuda')) throw Error('Unsupported request field');
     const cuda = body.cuda || 'cu128';
     if (!(id === 'krea2' ? ['cu124', 'cu128', 'cu130', 'cu132'] : ['cu128']).includes(cuda)) throw Error('Unsupported CUDA profile');
@@ -130,7 +130,7 @@ class EnvironmentManager {
     const args = ['-u', script, task.action, task.environment, '--cuda', task.cuda, '--report', reportFile];
     if (task.action === 'install') args.push('--no-activate');
     try {
-      await this.run(task, main, args, task.action === 'check' ? 150000 : 0);
+      await this.run(task, main, args, task.action === 'check' ? 210000 : 0);
       const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
       if (task.cancelled) throw Error('Stopped before activation');
       if (task.action === 'install') {
