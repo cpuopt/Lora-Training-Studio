@@ -228,3 +228,59 @@ it('shows partial channel writes separately from failed unwritten files', async 
   expect(receipts[1]!.text()).toContain('未更新 TXT')
   w.unmount()
 })
+
+it('blocks starting VLM tagging when custom prompt placeholders are empty and allows start once filled', async () => {
+  const placeholderConfig = {
+    ...structuredClone(config),
+    prompts: [{
+      id: 'krea2_char',
+      name: 'Krea2 角色 Lora VLM 自然语言',
+      system: 'Character is {角色名}.',
+      user: 'Describe {角色名}.',
+      user_with_tags: 'Describe {角色名} with {tags}.',
+      output_format: 'nl_caption',
+    }],
+    prompt_id: 'krea2_char',
+    prompt_variables: {},
+  }
+  mocks.api.mockImplementation((url: string, options: any) => {
+    if (url.endsWith('/models')) return Promise.resolve(model)
+    if (url.startsWith('/api/annotations/settings')) return Promise.resolve(options?.method === 'PUT' ? { ...options.body, has_key: true } : structuredClone(placeholderConfig))
+    return Promise.resolve(structuredClone({ ...result, options: { booru: false, nl: true } }))
+  })
+  const w = mount(AnnotationPanel)
+  await flushPromises()
+  await setSwitch(w, '启用 Booru 标签', false)
+  await setSwitch(w, '启用自然语言 Captioner', true)
+  expect(w.text()).toContain('待填占位符 1 项')
+  expect(w.text()).toContain('尚有未填写的提示词占位符：{角色名}')
+
+  await w.findAll('button').find(b => b.text() === '开始打标')!.trigger('click'); await flushPromises()
+  expect(mocks.api.mock.calls.some(([url]) => url === '/api/annotations/jobs')).toBe(false)
+  expect(w.get('.ad-alert-err').text()).toContain('请先填写提示词占位符：{角色名}')
+
+  await w.get('input[aria-label="占位符 角色名"]').setValue('alice')
+  expect(w.text()).not.toContain('待填占位符 1 项')
+  await w.findAll('button').find(b => b.text() === '开始打标')!.trigger('click'); await flushPromises()
+  expect(mocks.api.mock.calls.some(([url]) => url === '/api/annotations/jobs')).toBe(true)
+  w.unmount()
+})
+
+it('flushes both annotation and captioner settings when Ctrl+S save event is dispatched', async () => {
+  mocks.api.mockImplementation((url: string, options: any) => {
+    if (url.endsWith('/models')) return Promise.resolve(model)
+    if (url.startsWith('/api/annotations/settings')) return Promise.resolve(options?.method === 'PUT' ? { ...options.body, has_key: true } : structuredClone(config))
+    return Promise.resolve(structuredClone(result))
+  })
+  const w = mount(AnnotationPanel)
+  await flushPromises()
+  await w.find('textarea[aria-label="系统提示词"]').setValue('Ctrl+S saved system')
+  const detail: { promises: Promise<unknown>[] } = { promises: [] }
+  window.dispatchEvent(new CustomEvent('anima-save-annotations', { detail }))
+  await Promise.all(detail.promises)
+  expect(mocks.api).toHaveBeenCalledWith('/api/annotations/settings?project=Project+A', expect.objectContaining({
+    method: 'PUT',
+    body: expect.objectContaining({ prompts: [expect.objectContaining({ system: 'Ctrl+S saved system' })] }),
+  }))
+  w.unmount()
+})

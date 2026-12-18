@@ -5,12 +5,14 @@ import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
 import SegmentedControl from '@/components/ui/SegmentedControl.vue'
 import NumberStepper from '@/components/ui/NumberStepper.vue'
 import { configAutosave } from './config-autosave'
+import { extractPlaceholders, missingPlaceholders as findMissingPlaceholders, type PlaceholderEntry } from './placeholders'
 
 const props = defineProps<{ directory?: string; project?: string; disabled?: boolean }>()
 const settings = ref<any>(null), models = ref<string[]>([]), key = ref(''), clearKey = ref(false)
-const busy = ref(false), message = ref(''), loadError = ref('')
+const busy = ref(false), message = ref(''), saveError = ref(''), loadError = ref('')
 let loaded = false, applying = false, disposed = false
 const preset = computed(() => settings.value?.prompts.find((p: any) => p.id === settings.value.prompt_id))
+const missingTagsToken = computed(() => !!settings.value?.include_tags && !!preset.value && !String(preset.value.user_with_tags || '').includes('{tags}'))
 const query = `?${new URLSearchParams({ ...(props.directory ? { directory: props.directory } : {}), ...(props.project ? { project: props.project } : {}) })}`
 const settingsUrl = `/api/annotations/settings${query}`
 const formatOptions = [
@@ -20,21 +22,51 @@ const formatOptions = [
 ]
 const provider = computed(() => settings.value?.providers?.find((p: any) => p.id === settings.value.provider_id && p.enabled))
 const efforts = computed(() => provider.value?.efforts?.[settings.value.provider_model] || [])
+const activeUserPrompt = computed(() => {
+  if (!preset.value) return ''
+  return settings.value?.include_tags === false ? (preset.value.user || '') : (preset.value.user_with_tags || '')
+})
+const detectedPlaceholders = computed<PlaceholderEntry[]>(() => {
+  if (!preset.value) return []
+  return extractPlaceholders(preset.value.system || '', activeUserPrompt.value)
+})
+const missingPlaceholders = computed<string[]>(() => {
+  if (!preset.value) return []
+  return findMissingPlaceholders(preset.value.system || '', activeUserPrompt.value, settings.value?.prompt_variables || {})
+})
+function placeholderValue(name: string) {
+  return settings.value?.prompt_variables?.[name] ?? ''
+}
+function setPlaceholderValue(name: string, value: string) {
+  if (!settings.value) return
+  if (!settings.value.prompt_variables || typeof settings.value.prompt_variables !== 'object') {
+    settings.value.prompt_variables = {}
+  }
+  settings.value.prompt_variables[name] = value
+}
+function placeholderLocations(item: PlaceholderEntry) {
+  const parts: string[] = []
+  if (item.systemCount) parts.push(`系统 ${item.systemCount} 处`)
+  if (item.userCount) parts.push(`用户 ${item.userCount} 处`)
+  return parts.join(' · ')
+}
 const summary = computed(() => ({
   model: settings.value?.provider_id ? settings.value.provider_model || '' : settings.value?.model || '',
   includeTags: !!settings.value?.include_tags,
+  missingPlaceholders: missingPlaceholders.value,
 }))
 
 function payload() {
   const value = settings.value || {}
   return { provider_id: value.provider_id, provider_model: value.provider_model, effort: value.effort,
     endpoint: value.endpoint, model: value.model, prompts: value.prompts, prompt_id: value.prompt_id,
+    prompt_variables: { ...(value.prompt_variables || {}) },
     include_tags: value.include_tags, max_tokens: value.max_tokens, timeout: value.timeout,
     available_models: [...models.value], api_key: key.value, clear_key: clearKey.value }
 }
 const autosave = configAutosave(async () => {
   const sent = payload()
-  if (!disposed) message.value = '正在保存配置…'
+  if (!disposed) { saveError.value = ''; message.value = '正在保存配置…' }
   const result = await api(settingsUrl, { method: 'PUT', body: sent })
   applying = true
   try {
@@ -42,9 +74,15 @@ const autosave = configAutosave(async () => {
     if (key.value === sent.api_key) key.value = ''
     if (clearKey.value === sent.clear_key) clearKey.value = false
   } finally { applying = false }
-  if (!disposed) message.value = '配置已自动保存'
-}, (e: any) => { if (!disposed) message.value = `配置尚未保存：${e.message}` })
-watch(payload, () => { if (loaded && !applying) { message.value = '配置待保存…'; autosave.changed() } }, { deep: true, flush: 'sync' })
+  if (!disposed) { saveError.value = ''; message.value = '配置已自动保存' }
+}, (e: any) => {
+  if (!disposed) {
+    const msg = `配置尚未保存：${e?.message || String(e)}`
+    saveError.value = msg
+    message.value = msg
+  }
+})
+watch(payload, () => { if (loaded && !applying) { saveError.value = ''; message.value = '配置待保存…'; autosave.changed() } }, { deep: true, flush: 'sync' })
 async function load() {
   loadError.value = ''
   try {
@@ -52,17 +90,33 @@ async function load() {
     if (disposed) return
     if (!Array.isArray(value?.prompts) || !value.prompts.length) throw Error('Captioner 设置响应无效')
     loaded = false
-    settings.value = { provider_id: '', provider_model: '', effort: '', ...value }; models.value = value.available_models || []
+    settings.value = { provider_id: '', provider_model: '', effort: '', prompt_variables: {}, ...value }; models.value = value.available_models || []
+    if (!settings.value.prompt_variables || typeof settings.value.prompt_variables !== 'object' || Array.isArray(settings.value.prompt_variables)) {
+      settings.value.prompt_variables = {}
+    }
     loaded = true; autosave.changed()
   } catch (e: any) { loadError.value = e.message }
 }
 async function save() {
   if (!settings.value) throw Error('Captioner 配置尚未读取，请重试')
   if (busy.value) throw Error('请等待 Captioner 配置操作完成')
-  autosave.changed(); await autosave.flush()
-  return settings.value
+  try {
+    autosave.changed(); await autosave.flush()
+    saveError.value = ''
+    const now = new Date()
+    const hh = String(now.getHours()).padStart(2, '0')
+    const mm = String(now.getMinutes()).padStart(2, '0')
+    const ss = String(now.getSeconds()).padStart(2, '0')
+    message.value = `配置已保存 (${hh}:${mm}:${ss})`
+    return settings.value
+  } catch (e: any) {
+    const msg = `配置尚未保存：${e?.message || String(e)}`
+    saveError.value = msg
+    message.value = msg
+    throw e
+  }
 }
-async function saveButton() { try { await save() } catch (e: any) { message.value = e.message } }
+async function saveButton() { try { await save() } catch { /* surfaced via saveError */ } }
 async function getModels() {
   busy.value = true; message.value = ''
   try {
@@ -98,7 +152,7 @@ function pageHide() {
 }
 onMounted(() => window.addEventListener('pagehide', pageHide))
 onBeforeUnmount(() => { disposed = true; window.removeEventListener('pagehide', pageHide); autosave.clearTimer(); void autosave.flush().catch(() => {}) })
-defineExpose({ save, flush: autosave.flush, summary })
+defineExpose({ save, flush: autosave.flush, summary, missingPlaceholders })
 </script>
 
 <template>
@@ -215,16 +269,46 @@ defineExpose({ save, flush: autosave.flush, summary })
         </label>
         <label v-if="settings.include_tags" class="cc-field">
           <span class="cc-label">用户提示词（带标签上下文）</span>
-          <textarea v-model="preset.user_with_tags" aria-label="用户提示词（带标签上下文）" class="input w-full min-h-24" />
+          <textarea v-model="preset.user_with_tags" aria-label="用户提示词（带标签上下文）" class="input w-full min-h-24" :class="{ 'cc-ph-input-missing': missingTagsToken }" />
+          <p v-if="missingTagsToken" role="alert" class="cc-error">带标签的用户提示词必须包含 <code>{tags}</code> 才能保存；如不需要喂入标签，请关闭上方「把 danbooru 标签作为上下文喂给 VLM」。</p>
         </label>
         <label v-else class="cc-field">
           <span class="cc-label">用户提示词（不带标签上下文）</span>
           <textarea v-model="preset.user" aria-label="用户提示词（不带标签上下文）" class="input w-full min-h-24" />
         </label>
+
+        <section v-if="detectedPlaceholders.length" class="cc-placeholders" :class="{ 'is-missing': missingPlaceholders.length > 0 }" aria-label="占位符注入设置">
+          <div class="cc-ph-head">
+            <span class="cc-label">占位符注入设置</span>
+            <span v-if="missingPlaceholders.length" class="cc-ph-badge warn" role="status">还有 {{ missingPlaceholders.length }} 项未填写</span>
+            <span v-else class="cc-ph-badge ok" role="status">已全部填写</span>
+          </div>
+          <p class="cc-hint">实时检测到系统或用户提示词中的自定义 <code>{占位符}</code>。同名占位符只需填写一次，发给 VLM 前会一并替换（不修改原预设）。</p>
+          <div class="cc-ph-list">
+            <label v-for="item in detectedPlaceholders" :key="item.name" class="cc-ph-item">
+              <div class="cc-ph-meta">
+                <code class="cc-ph-token">{{ '{' + item.name + '}' }}</code>
+                <span class="cc-label-muted">{{ placeholderLocations(item) }}</span>
+              </div>
+              <input
+                :value="placeholderValue(item.name)"
+                :aria-label="`占位符 ${item.name}`"
+                class="input w-full"
+                :class="{ 'cc-ph-input-missing': !placeholderValue(item.name).trim() }"
+                :placeholder="`必填：输入 {${item.name}} 的替换内容`"
+                @input="setPlaceholderValue(item.name, ($event.target as HTMLInputElement).value)"
+              />
+            </label>
+          </div>
+        </section>
       </div>
 
       <div class="cc-foot-row">
-        <p class="cc-hint flex-1">{tags} 为 danbooru 标签，{filename} 为图片文件名。系统、用户提示词按原文使用。API Key 不回传页面；运行时会向所填 API 发送图片。</p>
+        <div class="cc-foot-meta flex-1 min-w-0">
+          <p v-if="saveError" role="alert" class="cc-error">{{ saveError }}</p>
+          <p v-else-if="message" role="status" class="cc-status">{{ message }}</p>
+          <p class="cc-hint">{tags} 为 danbooru 标签，{filename} 为图片文件名；其他 {占位符} 会在上方实时检测并统一注入。API Key 不回传页面；运行时会向所填 API 发送图片。</p>
+        </div>
         <button type="button" class="btn cc-btn-nowrap" @click="saveButton">立即保存 Captioner 配置</button>
       </div>
     </fieldset>
@@ -250,5 +334,17 @@ defineExpose({ save, flush: autosave.flush, summary })
 .cc-preset-select { width: auto; min-width: 140px; }
 .cc-btn-nowrap { white-space: nowrap; flex-shrink: 0; }
 .cc-foot-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.cc-foot-meta { display: flex; flex-direction: column; gap: 4px; }
+.cc-placeholders { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: color-mix(in srgb, var(--muted) 45%, transparent); }
+.cc-placeholders.is-missing { border-color: color-mix(in srgb, var(--destructive) 55%, var(--border)); background: color-mix(in srgb, var(--destructive) 6%, transparent); }
+.cc-ph-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cc-ph-badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.cc-ph-badge.warn { color: var(--destructive); background: color-mix(in srgb, var(--destructive) 14%, transparent); }
+.cc-ph-badge.ok { color: #15803d; background: color-mix(in srgb, #16a34a 14%, transparent); }
+.cc-ph-list { display: flex; flex-direction: column; gap: 8px; }
+.cc-ph-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cc-ph-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cc-ph-token { font-size: 12px; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--foreground) 8%, transparent); }
+.cc-ph-input-missing { border-color: color-mix(in srgb, var(--destructive) 70%, var(--border)); }
 @media (max-width: 600px) { .cc-row-2 { grid-template-columns: 1fr; } }
 </style>

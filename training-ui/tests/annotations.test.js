@@ -611,3 +611,54 @@ test('project captioner settings are used by the job while later config saves le
     release(); await finish(service, snapshot.id);
     assert.equal(observed, 'original-model'); assert.equal(service.settings(directory, 'Project A').model, 'new-model');
 });
+
+test('custom prompt placeholders block start when missing, ignore JSON literals, and inject into system and user prompts', async t => {
+    const { extractPlaceholders, renderPrompt } = require('../shared/annotation-placeholders');
+    assert.deepEqual(
+        extractPlaceholders(
+            'Always name {角色名}. Return {"description": "a", "tags": "b"} for {角色名}.',
+            'Caption {角色名} in {style} with {tags} from {filename}.',
+        ),
+        [
+            { name: '角色名', systemCount: 2, userCount: 1, totalCount: 3 },
+            { name: 'style', systemCount: 0, userCount: 1, totalCount: 1 },
+        ],
+    );
+    assert.equal(
+        renderPrompt('Use {角色名} and {tags} ({filename})', { '角色名': 'rem' }, { tags: '1girl', filename: 'a.png' }),
+        'Use rem and 1girl (a.png)',
+    );
+
+    let sentBody;
+    const { service, directory } = await fixture(t, {
+        fetchImpl: async (_url, options) => {
+            sentBody = JSON.parse(options.body);
+            return Response.json({ choices: [{ message: { content: 'rem stands in snow.' } }] });
+        },
+    });
+    const settings = service.publicSettings();
+    const customPreset = {
+        id: 'krea2_char',
+        name: 'Krea2 角色 Lora VLM 自然语言',
+        system: 'Subject is {角色名}. Refer to {角色名} consistently.',
+        user: 'Describe {角色名} clearly.',
+        user_with_tags: 'Describe {角色名} clearly with {tags} ({filename}).',
+        output_format: 'nl_caption',
+    };
+    configure(service, {
+        prompts: [...settings.prompts, customPreset],
+        prompt_id: 'krea2_char',
+        include_tags: true,
+        prompt_variables: {},
+    });
+
+    await assert.rejects(service.start({ directory, booru: false, nl: true }), /请先填写提示词占位符：\{角色名\}/);
+
+    service.saveSettings({ prompt_variables: { '角色名': 'rem_character' } });
+    const snapshot = await service.start({ directory, booru: false, nl: true });
+    const job = await finish(service, snapshot.id);
+    assert.equal(job.status, 'completed');
+    assert.equal(sentBody.messages[0].content, 'Subject is rem_character. Refer to rem_character consistently.');
+    assert.equal(sentBody.messages[1].content[0].text, 'Describe rem_character clearly with  (one.png).');
+    assert.equal(service.settings().prompts.find(p => p.id === 'krea2_char').user, 'Describe {角色名} clearly.');
+});

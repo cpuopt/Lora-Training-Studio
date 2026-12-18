@@ -9,6 +9,7 @@ const { pythonAt } = require('./environment-manager');
 const { killProcess } = require('./process-killer');
 const { CaptionProviders, bridge } = require('./caption-providers');
 const { readCaption, writeCaption } = require('./annotation-sidecars');
+const { missingPlaceholders, renderPrompt } = require('../shared/annotation-placeholders');
 
 const MODEL = 'eva02-large-tagger-v3';
 const RUNTIMES = {
@@ -96,8 +97,18 @@ function normalizeSettings(input, previous = {}) {
         if (typeof value !== 'string' || value.length > 1000) fail('提供商配置无效');
         selection[field] = value;
     }
+    const rawVars = input.prompt_variables ?? previous.prompt_variables ?? {};
+    if (!rawVars || typeof rawVars !== 'object' || Array.isArray(rawVars)) fail('提示词占位符配置无效');
+    const prompt_variables = {};
+    const varEntries = Object.entries(rawVars);
+    if (varEntries.length > 100) fail('提示词占位符数量不能超过 100');
+    for (const [k, v] of varEntries) {
+        const key = String(k).trim();
+        if (!key || key.length > 80 || typeof v !== 'string' || v.length > 2000) fail('提示词占位符配置无效');
+        prompt_variables[key] = v;
+    }
     return { ...selection, endpoint, model: input.model.trim(), api_key: input.clear_key ? '' : input.api_key || previous.api_key || '',
-        prompts, prompt_id: input.prompt_id, max_tokens: tokens, timeout, include_tags: input.include_tags !== false, presets_version: 2,
+        prompts, prompt_id: input.prompt_id, prompt_variables, max_tokens: tokens, timeout, include_tags: input.include_tags !== false, presets_version: 2,
         directory: directory.trim(), tagging: normalizeTagging(input.tagging ?? previous.tagging), available_models: [...new Set(availableModels)] };
 }
 
@@ -145,6 +156,7 @@ class AnnotationService {
         const result = migrateSettings(file ? JSON.parse(fs.readFileSync(file, 'utf8')) : { endpoint: '', model: '', api_key: '', prompts: structuredClone(DEFAULT_PROMPTS), prompt_id: 'lora_training', max_tokens: 512, timeout: 120, include_tags: true });
         result.tagging = normalizeTagging(result.tagging, this.profile());
         result.available_models ??= [];
+        result.prompt_variables = result.prompt_variables && typeof result.prompt_variables === 'object' && !Array.isArray(result.prompt_variables) ? result.prompt_variables : {};
         result.directory = project && file === candidates[0] && typeof result.directory === 'string' ? result.directory : '';
         return result;
     }
@@ -329,6 +341,11 @@ class AnnotationService {
             const preset = settings.prompts.find(p => p.id === settings.prompt_id);
             options.caption_format = preset?.output_format || 'nl_caption';
             if (options.nl && !settings.provider_id && (!settings.endpoint || !settings.model)) fail('请先在打标页配置 Captioner 地址和模型');
+            if (options.nl && preset) {
+                const activeUser = settings.include_tags === false ? preset.user : preset.user_with_tags;
+                const missing = missingPlaceholders(preset.system, activeUser, settings.prompt_variables);
+                if (missing.length) fail(`请先填写提示词占位符：${missing.map(name => `{${name}}`).join('、')}`);
+            }
             if (options.nl && settings.kind && settings.kind !== 'openai') options.vlm_concurrency = Math.min(2, options.vlm_concurrency);
             if (options.booru && (!this.environmentStatus(options.runtime_profile).installed || !this.status().downloaded)) fail('请先在设置中安装所选环境并下载 EVA02 模型');
             const scan = await this.scan(body.directory, body.recursive === true);
@@ -387,8 +404,11 @@ class AnnotationService {
         const data = await sharp(file, { limitInputPixels: 64 * 1024 ** 2 }).rotate().flatten({ background: '#ffffff' }).resize(1536, 1536, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 90 }).toBuffer();
         const preset = settings.prompts.find(p => p.id === settings.prompt_id);
         const userPrompt = settings.include_tags === false ? preset.user : preset.user_with_tags;
-        const messages = [...(preset.system ? [{ role: 'system', content: preset.system }] : []), { role: 'user', content: [
-            { type: 'text', text: userPrompt.replaceAll('{tags}', settings.include_tags === false ? '' : tags).replaceAll('{filename}', path.basename(file)) },
+        const builtins = { tags: settings.include_tags === false ? '' : tags, filename: path.basename(file) };
+        const renderedSystem = renderPrompt(preset.system, settings.prompt_variables, builtins);
+        const renderedUser = renderPrompt(userPrompt, settings.prompt_variables, builtins);
+        const messages = [...(renderedSystem ? [{ role: 'system', content: renderedSystem }] : []), { role: 'user', content: [
+            { type: 'text', text: renderedUser },
             { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data.toString('base64')}` } }] }];
         let text;
         if (settings.kind === 'agy' || settings.kind === 'codex') {

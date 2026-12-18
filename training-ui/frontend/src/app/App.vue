@@ -178,6 +178,14 @@ function unload(event: BeforeUnloadEvent) { if (unsaved.value) { event.preventDe
 function keyboard(event: KeyboardEvent) {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
+    if (activeTab.value === 'annotations') {
+      const detail: { promises: Promise<unknown>[] } = { promises: [] }
+      window.dispatchEvent(new CustomEvent('anima-save-annotations', { detail }))
+      if (detail.promises.length) {
+        void run(async () => { await Promise.all(detail.promises) })
+        return
+      }
+    }
     void run(() => activeTab.value === 'settings' ? store.saveGlobal() : store.save())
   }
 }

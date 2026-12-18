@@ -64,3 +64,51 @@ it('automatically persists prompt edits without starting tagging or pressing sav
   expect(w.text()).toContain('配置已自动保存')
   w.unmount()
 })
+
+it('detects custom placeholders across system and user prompts in real time, deduplicates them, and persists values', async () => {
+  vi.useFakeTimers()
+  const customSettings = {
+    ...structuredClone(settings),
+    prompts: [{
+      id: 'krea2_char',
+      name: 'Krea2 角色 Lora VLM 自然语言',
+      system: 'Keep {"description": "x", "tags": "y"} and name {角色名} ({角色名}).',
+      user: 'Plain {角色名}.',
+      user_with_tags: 'Describe {角色名} with {tags} and {filename}.',
+      output_format: 'nl_caption',
+    }],
+    prompt_id: 'krea2_char',
+    prompt_variables: {},
+  }
+  mocks.api.mockImplementation((_url: string, options: any) => Promise.resolve(options?.method === 'PUT' ? { ...options.body, has_key: true } : structuredClone(customSettings)))
+  const w = mount(CaptionerConfig, { props: { project: 'Project A' } }); await flushPromises()
+
+  const section = w.find('section[aria-label="占位符注入设置"]')
+  expect(section.exists()).toBe(true)
+  expect(section.text()).toContain('还有 1 项未填写')
+  expect(section.text()).toContain('{角色名}')
+  expect(section.text()).toContain('系统 2 处 · 用户 1 处')
+  expect(section.findAll('input')).toHaveLength(1)
+
+  await section.get('input[aria-label="占位符 角色名"]').setValue('rem')
+  expect(section.text()).toContain('已全部填写')
+  await vi.advanceTimersByTimeAsync(350); await flushPromises()
+  expect(mocks.api).toHaveBeenCalledWith('/api/annotations/settings?project=Project+A', expect.objectContaining({
+    method: 'PUT',
+    body: expect.objectContaining({ prompt_variables: { '角色名': 'rem' } }),
+  }))
+  w.unmount()
+})
+
+it('shows inline error near the prompt and bottom save button when tagged prompt lacks {tags} or save fails', async () => {
+  mocks.api.mockImplementation((_url: string, options: any) => {
+    if (options?.method === 'PUT') return Promise.reject(Error('带标签的用户提示词必须包含 {tags}'))
+    return Promise.resolve(structuredClone(settings))
+  })
+  const w = mount(CaptionerConfig, { props: { project: 'Project A' } }); await flushPromises()
+  await w.find('textarea[aria-label="用户提示词（带标签上下文）"]').setValue('No tags token here')
+  expect(w.text()).toContain('带标签的用户提示词必须包含 {tags} 才能保存')
+  await w.findAll('button').find(b => b.text() === '立即保存 Captioner 配置')!.trigger('click'); await flushPromises()
+  expect(w.get('.cc-foot-meta [role="alert"]').text()).toContain('带标签的用户提示词必须包含 {tags}')
+  w.unmount()
+})

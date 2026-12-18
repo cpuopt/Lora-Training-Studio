@@ -118,6 +118,11 @@ async function start() {
     await autosave.flush().catch(e => { reportSaveFailure(e); throw e })
     if (nl.value) {
       if (!captioner) throw Error('Captioner 配置尚未读取')
+      const missing = captioner.summary?.missingPlaceholders || []
+      if (missing.length) {
+        vlmOpen.value = true
+        throw Error(`请先填写提示词占位符：${missing.map((name: string) => `{${name}}`).join('、')}`)
+      }
       await captioner.save()
     }
     const result = await api('/api/annotations/jobs', { method: 'POST', body: { directory: targetDirectory, project, ...taggingOptions() } })
@@ -159,8 +164,20 @@ onMounted(loadPreferences)
 function pageHide() {
   if (loaded.value && autosave.dirty()) void fetch(settingsUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settingsPayload()), keepalive: true }).catch(() => {})
 }
-onMounted(() => window.addEventListener('pagehide', pageHide))
-onBeforeUnmount(() => { disposed = true; clearTimeout(timer); window.removeEventListener('pagehide', pageHide); autosave.clearTimer(); void autosave.flush().catch(() => {}) })
+function saveAllSettings(event: Event) {
+  const detail = (event as CustomEvent<{ promises?: Promise<unknown>[] }>).detail
+  const task = (async () => {
+    if (loaded.value) {
+      autosave.changed()
+      await autosave.flush().catch(e => { reportSaveFailure(e); throw e })
+    }
+    if (captionerConfig.value) await captionerConfig.value.save()
+  })()
+  if (detail && Array.isArray(detail.promises)) detail.promises.push(task)
+  else void task.catch(e => { error.value = e instanceof Error ? e.message : String(e) })
+}
+onMounted(() => { window.addEventListener('pagehide', pageHide); window.addEventListener('anima-save-annotations', saveAllSettings) })
+onBeforeUnmount(() => { disposed = true; clearTimeout(timer); window.removeEventListener('pagehide', pageHide); window.removeEventListener('anima-save-annotations', saveAllSettings); autosave.clearTimer(); void autosave.flush().catch(() => {}) })
 
 /* Telemetry & KPI computations */
 const jobBooru = computed(() => job.value?.options?.booru ?? booru.value)
@@ -250,6 +267,8 @@ const filteredItems = computed(() => {
   if (logFilter.value === 'err') return items.value.filter(i => i.error)
   return items.value
 })
+const missingPlaceholderList = computed<string[]>(() => captionerConfig.value?.summary?.missingPlaceholders || [])
+const missingPlaceholderText = computed(() => missingPlaceholderList.value.map(n => `{${n}}`).join('、'))
 </script>
 
 <template>
@@ -371,6 +390,7 @@ const filteredItems = computed(() => {
                 <span class="ad-chip">{{ captionerConfig?.summary?.model || '未选模型' }}</span>
                 <span class="ad-chip">并发 {{ vlmConcurrency }}</span>
                 <span class="ad-chip" :class="{ ok: captionerConfig?.summary?.includeTags }">{{ captionerConfig?.summary?.includeTags ? '喂入标签' : '不喂标签' }}</span>
+                <span v-if="nl && captionerConfig?.summary?.missingPlaceholders?.length" class="ad-chip warn">待填占位符 {{ captionerConfig.summary.missingPlaceholders.length }} 项</span>
               </div>
             </div>
             <span class="ad-chev">▾</span>
@@ -396,6 +416,9 @@ const filteredItems = computed(() => {
     </div>
 
     <footer class="ad-footer">
+      <p v-if="nl && missingPlaceholderList.length" class="ad-alert-err m-0" role="status">
+        尚有未填写的提示词占位符：{{ missingPlaceholderText }}
+      </p>
       <div class="ad-footer-actions">
         <button v-if="!loaded && !pending" type="button" class="btn" @click="loadPreferences">重新读取配置</button>
         <button v-if="running" type="button" class="btn ad-btn-danger" @click="cancel">停止打标</button>
@@ -542,6 +565,7 @@ const filteredItems = computed(() => {
 .ad-chips { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 4px; }
 .ad-chip { font-size: 12px; padding: 1px 7px; border-radius: 4px; background: var(--secondary); color: var(--muted-foreground); }
 .ad-chip.ok { color: #5ace9d; background: color-mix(in srgb, #5ace9d 14%, transparent); }
+.ad-chip.warn { color: var(--destructive); background: color-mix(in srgb, var(--destructive) 14%, transparent); font-weight: 600; }
 .ad-chev { font-size: 12px; color: var(--muted-foreground); transition: transform 0.15s; flex-shrink: 0; }
 .ad-card.collapsed .ad-chev { transform: rotate(-90deg); }
 .ad-card-body { padding: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
@@ -617,8 +641,8 @@ const filteredItems = computed(() => {
 .ad-log-rows { max-height: 160px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
 .ad-log-row { font-size: 12px; padding: 6px 9px; border-radius: 5px; background: var(--muted); display: flex; flex-direction: column; gap: 2px; }
 
-.ad-footer { padding: 12px 20px; border-top: 1px solid var(--border); background: var(--card); display: flex; align-items: center; justify-content: flex-end; }
-.ad-footer-actions { display: flex; align-items: center; gap: 8px; }
+.ad-footer { padding: 12px 20px; border-top: 1px solid var(--border); background: var(--card); display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
+.ad-footer-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .ad-btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); font-weight: 600; }
 .ad-btn-danger { background: var(--destructive); color: #fff; border-color: var(--destructive); font-weight: 600; }
 
