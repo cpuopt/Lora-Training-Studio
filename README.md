@@ -36,6 +36,12 @@ bash training-ui/start_linux.sh
 3. 点击 **新建**，选择架构并命名任务。在 **数据集** 中绑定服务器目录或导入图片与同名说明文件；在 **网络** 中选择适配器，在 **训练** 中设置学习率、轮次和保存间隔。
 4. 在 **提示词与生成** 中设置固定提示词、种子和采样间隔，保存并开始训练。用 **控制台** 看进度，在 **样例** 中比较轮次，再到 **训练产出** 检查对应权重。
 
+## 数据集批量打标
+
+在打标页可以单独运行标签模型或视觉语言模型（VLM），也可以同时运行两者。VLM 队列默认每次处理 1 张图片，并发数可设为 1–64，按项目自动保存。使用外部服务时，图片和提示词会发送给所选服务。
+
+**开始前请备份已有标注。** 每个通道完成后会直接更新图片旁的同名 `.txt` 文件，覆盖已有内容，不自动备份。建议先用少量图片检查输出格式，再处理整个目录。[打标配置与写入规则](training-ui/ANNOTATIONS.md)
+
 ## 架构总览
 
 ```mermaid
@@ -78,10 +84,33 @@ Express 根据任务架构选择解释器和启动脚本，训练日志、队列
 | --- | --- | --- |
 | **Anima** · DiT、Qwen3、Qwen-Image VAE | [anima_train_network.py](anima_train_network.py) 复用仓内训练循环，加载 `networks.lora_anima`、`networks.loha` 或 `networks.lokr` | LoRA、LoHa、LoKr；普通 Linear 层在单卡上可启用 DoRA 或 DoKr。LoHa/LoKr 不支持 TP/SP，内置独立出图脚本也不支持这两类权重。另有全量微调入口。 |
 | **Lumina** · DiT、Gemma 2、Lumina VAE | [lumina_train_network.py](lumina_train_network.py) 使用同一套 Python 依赖，加载独立的 [lora_lumina](networks/lora_lumina.py) | LoRA。架构支持合一权重路径；独立生成走 `lumina_gen.py`。 |
-| **Krea 2** · RAW、Qwen3-VL-4B、Qwen-Image VAE | [Krea 后端](training-ui/lib/krea2-backend.js) 调用仓内 Musubi Tuner 0.3.6，先缓存图像潜变量和文本编码，再训练 | 单卡 DiT LoRA / LoKR，使用 `musubi_tuner.networks.lora_krea2` 或 `musubi_tuner.networks.lokr`。训练和训练预览使用 RAW，独立生成可选 Turbo。 |
+| **Krea 2** · RAW、Qwen3-VL-4B、Qwen-Image VAE | [Krea 后端](training-ui/lib/krea2-backend.js) 调用仓内 Musubi Tuner 0.3.6，先缓存图像潜变量和文本编码，再训练 | 单卡 DiT LoRA / LoKR，使用 `musubi_tuner.networks.lora_krea2` 或 `musubi_tuner.networks.lokr`。训练使用 RAW，训练预览和独立生成均可选 RAW 或 Turbo。 |
 | **MOSS-Image** · Base 或 SFT、Qwen3.5-9B、FLUX.2 VAE | [MOSS 后端](training-ui/lib/moss-backend.js) 调用仓内 sd-scripts 0.12.2；适配器由该后端的 `networks.lora_generic`、`networks.loha`、`networks.lokr` 实现 | 单张支持 BF16 的 NVIDIA GPU，训练 DiT、冻结文本编码器。三类适配器都接入训练内采样、恢复和独立生成。 |
 
 Krea 2 和 MOSS 使用仓库固定的上游源码及本地补丁。准备模型时按各自指南选择单文件或分片，并核对已有验证范围。[Krea 2 模型下载](docs/KREA2_MODEL_DOWNLOAD.md) · [Krea 2 功能与验证](docs/KREA2.md) · [MOSS 配置](docs/MOSS_IMAGE.md) · [MOSS 验证记录](docs/MOSS_IMAGE_VALIDATION.md)
+
+### Krea 2 训练与调优
+
+| 入口 | 用法 |
+| --- | --- |
+| **网络 → LoRA 训练层** | 通过预设选择全层或仅注意力等范围，也可按类型或层名调整训练开关、Rank 和 Alpha。续训时，训练层和 Rank 要与来源一致。 |
+| **训练** | Dynamic Scaled FP8 和 DiT ConvRot INT8 只能选一种。使用 LoRA 并启用 ConvRot INT8 后，可试用「ConvRot LoRA 融合（实验）」。 |
+| **提示词与生成 → 训练采样底模** | 默认用 RAW 预览。选择 Turbo 后，单独设置采样步数（默认 8）。Turbo 固定 CFG 为 1，忽略提示词卡片中的步数、CFG 和负面提示词。采样结束后自动切回 RAW 训练。 |
+| **控制台 → 性能记录** | 默认关闭。训练前选择「轻量」或「详细」并保存，下次启动训练时生效。详细模式可指定起始累计步，从该步开始记录每步 GPU 耗时和各块明细。 |
+
+要判断调整参数后训练是否变快，在 **控制台 → 性能分析** 选取另一条历史记录，比较相同分辨率桶的步耗时。P50 反映典型速度，P95 有助于发现偶发的慢步。记录可导出为 CSV。
+
+#### Krea 2 如何选择续训方式
+
+在 **网络 → 权重初始化与断点续训** 中，根据是否要保留训练进度和优化器状态选择。
+
+| 目标 | 选择 | 训练进度与状态 |
+| --- | --- | --- |
+| 用已有权重开始新任务 | Network Weights | 加载适配器权重，轮次和步数从零开始。 |
+| 从中断处继续 | 完整续训 | 需要对应的 `*-state` 目录，恢复进度、权重、优化器、学习率调度器和随机状态。 |
+| 保留进度，换一套优化参数 | 仅权重续训 | 沿用轮次和步数，按当前配置重新初始化优化器和学习率调度器。没有完整状态时也可选。 |
+
+续训时先清空 **Network Weights**。要从较早轮次试验新参数，关闭「自动选择最近的续训来源」，手动选择「续训起点」并填写新的「续训分支名」，让后续权重以新名称保存。
 
 ### 一个训练项目保存什么
 
@@ -94,7 +123,7 @@ Training Studio 用**任务（job）**组织一次训练配置及其产出。同
 | 图片与标注 | 导入文件存入 `training-ui/datasets/`；直接绑定的目录保留在原位置 | 子集配置引用图片目录，可导入文件夹、ZIP 或 7z。Krea 2 和 MOSS 的每张图片都需要同名 caption 文件，允许空文件 |
 | 训练输出 | 任务内的 `output/`、`output/sample/`、`samples/` | 分别保存模型权重、训练中采样、独立生成图片。启用状态保存后，可用 `*-state` 目录恢复优化器和训练进度 |
 
-若要逐轮选模，将保存间隔设为每个 epoch，并检查旧权重保留数量。选用已有适配器权重会初始化网络参数；需要续接一次中断的训练时，选择对应的训练状态目录。下载大型权重前，以控制台的保存完成日志为准。[数据集导入与访问](training-ui/DATASETS.md) · [训练产出与文件预览](training-ui/ARTIFACTS.md)
+若要逐轮选模，将保存间隔设为每个 epoch，并检查旧权重保留数量。若要在训练中断后恢复优化器状态，请提前启用状态保存。下载大型权重前，以控制台的保存完成日志为准。[数据集导入与访问](training-ui/DATASETS.md) · [训练产出与文件预览](training-ui/ARTIFACTS.md)
 
 ![训练控制台同时显示设备显存、训练日志和最近关键节点](docs/screenshots/console.png)
 
