@@ -27,6 +27,7 @@ import huggingface_hub
 import toml
 
 import torch
+from musubi_tuner.training.perf_recorder import perf
 from tqdm import tqdm
 from accelerate.utils import set_seed
 from accelerate import Accelerator, PartialState
@@ -1060,6 +1061,10 @@ class NetworkTrainer:
         ts_str = time.strftime("%Y%m%d%H%M%S", time.localtime())
         num_suffix = f"e{epoch:06d}" if epoch is not None else f"{steps:06d}"
         seed_suffix = "" if seed is None else f"_{seed}"
+        epoch_offset = getattr(self, "resume_epoch_offset", 0)
+        step_offset = getattr(self, "resume_step_offset", 0)
+        if epoch_offset or step_offset:
+            num_suffix = f"e{epoch + epoch_offset:06d}" if epoch is not None else f"{steps + step_offset:06d}"
         prompt_idx = sample_parameter.get("enum", 0)
         save_path = (
             f"{'' if args.output_name is None else args.output_name + '_'}{num_suffix}_{prompt_idx:02d}_{ts_str}{seed_suffix}"
@@ -1262,7 +1267,11 @@ class NetworkTrainer:
             args, noise, latents, batch["timesteps"], noise_scheduler, accelerator.device, dit_dtype
         )
 
+        if perf.enabled:
+            perf.stage("forward")
         output = self.call_dit(args, accelerator, transformer, latents, batch, noise, noisy_model_input, timesteps, network_dtype)
+        if perf.enabled:
+            perf.stage("loss")
         return self.compute_loss(args, output, timesteps, noise_scheduler, dit_dtype, network_dtype, global_step)
 
     def compute_loss(
@@ -1934,6 +1943,24 @@ class NetworkTrainer:
         # epoch数を計算する
         num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
         num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
+        # Keep loop limits and scheduler cadence local, even if dataset size changed on resume.
+        epoch_offset = getattr(self, "resume_epoch_offset", 0)
+        step_offset = getattr(self, "resume_step_offset", 0)
+        continued = bool(epoch_offset or step_offset)
+        if continued:
+            # A manually selected older state must not overwrite a newer branch.
+            for filename in os.listdir(args.output_dir) if os.path.isdir(args.output_dir) else []:
+                suffix = filename.removeprefix(args.output_name + "-")
+                if suffix == filename or not suffix.endswith((".safetensors", "-state")):
+                    continue
+                index = suffix.removesuffix(".safetensors").removesuffix("-state")
+                limit = step_offset if index.startswith("step") else epoch_offset
+                index = index.removeprefix("step")
+                if index.isdecimal() and int(index) > limit:
+                    import uuid
+                    args.output_name += "-resume-" + uuid.uuid4().hex[:8]
+                    logger.warning("Later checkpoints exist; saving this branch as %s", args.output_name)
+                    break
 
         # 学習する
         # total_batch_size = args.train_batch_size * accelerator.num_processes * args.gradient_accumulation_steps
@@ -1964,11 +1991,11 @@ class NetworkTrainer:
             "ss_learning_rate": args.learning_rate,
             "ss_num_train_items": train_dataset_group.num_train_items,
             "ss_num_batches_per_epoch": len(train_dataloader),
-            "ss_num_epochs": num_train_epochs,
+            "ss_num_epochs": num_train_epochs + epoch_offset,
             "ss_gradient_checkpointing": args.gradient_checkpointing,
             "ss_gradient_checkpointing_cpu_offload": args.gradient_checkpointing_cpu_offload,
             "ss_gradient_accumulation_steps": args.gradient_accumulation_steps,
-            "ss_max_train_steps": args.max_train_steps,
+            "ss_max_train_steps": args.max_train_steps + step_offset,
             "ss_lr_warmup_steps": args.lr_warmup_steps,
             "ss_lr_scheduler": args.lr_scheduler,
             SS_METADATA_KEY_BASE_MODEL_VERSION: self.architecture_full_name,
@@ -2076,13 +2103,15 @@ class NetworkTrainer:
         )
 
         def save_model(ckpt_name: str, unwrapped_nw, steps, epoch_no, force_sync_upload=False):
+            if perf.enabled:
+                perf.stage("save")
             os.makedirs(args.output_dir, exist_ok=True)
             ckpt_file = os.path.join(args.output_dir, ckpt_name)
 
             accelerator.print(f"\nsaving checkpoint: {ckpt_file}")
             metadata["ss_training_finished_at"] = str(time.time())
-            metadata["ss_steps"] = str(steps)
-            metadata["ss_epoch"] = str(epoch_no)
+            metadata["ss_steps"] = str(steps + step_offset)
+            metadata["ss_epoch"] = str(epoch_no + epoch_offset)
             # re-evaluated per save so values observed during training (rather than
             # fixed at startup) are stored current
             metadata.update({k: str(v) for k, v in self.extra_metadata(args).items()})
@@ -2128,6 +2157,8 @@ class NetworkTrainer:
         def _do_sample(epoch_arg, steps_arg):
             if not should_sample_images(args, steps_arg, epoch_arg):
                 return
+            if perf.enabled:
+                perf.stage("preview")
             self.on_before_sample_images(
                 accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, network, sample_parameters, dit_dtype
             )
@@ -2147,7 +2178,7 @@ class NetworkTrainer:
             optimizer_train_fn()
         if len(accelerator.trackers) > 0:
             # log empty object to commit the sample images to wandb
-            accelerator.log({}, step=0)
+            accelerator.log({}, step=step_offset)
 
         # training loop
 
@@ -2163,14 +2194,15 @@ class NetworkTrainer:
         optimizer_train_fn()  # Set training mode
 
         for epoch in range(epoch_to_start, num_train_epochs):
-            accelerator.print(f"\nepoch {epoch + 1}/{num_train_epochs}")
-            current_epoch.value = epoch + 1
+            accelerator.print(f"\nepoch {epoch + 1 + epoch_offset}/{num_train_epochs + epoch_offset}")
+            current_epoch.value = epoch + 1 + epoch_offset
 
             metadata["ss_epoch"] = str(epoch + 1)
 
             accelerator.unwrap_model(network).on_epoch_start(transformer)
 
-            for step, batch in enumerate(train_dataloader):
+            batches = perf.batches(train_dataloader, epoch + 1 + epoch_offset, step_offset + 1) if perf.enabled else train_dataloader
+            for step, batch in enumerate(batches):
                 # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
 
                 latents = batch["latents"]
@@ -2199,7 +2231,11 @@ class NetworkTrainer:
                     )
 
                     grad_metrics = {}
+                    if perf.enabled:
+                        perf.stage("backward")
                     accelerator.backward(loss)
+                    if perf.enabled:
+                        perf.stage("optimizer")
                     if accelerator.sync_gradients:
                         # self.all_reduce_network(accelerator, network)  # sync DDP grad manually
                         state = accelerate.PartialState()
@@ -2233,6 +2269,8 @@ class NetworkTrainer:
                 if accelerator.sync_gradients:
                     progress_bar.update(1)
                     global_step += 1
+                    if perf.enabled:
+                        perf.finish(bool(accelerator.optimizer_step_was_skipped))
 
                     # to avoid calling optimizer_eval_fn() too frequently, we call it only when we need to sample images or save the model
                     should_sampling = should_sample_images(args, global_step, epoch=None)
@@ -2247,15 +2285,17 @@ class NetworkTrainer:
                         if should_saving:
                             accelerator.wait_for_everyone()
                             if accelerator.is_main_process:
-                                ckpt_name = train_utils.get_step_ckpt_name(args.output_name, global_step)
+                                ckpt_name = train_utils.get_step_ckpt_name(args.output_name, global_step + step_offset)
                                 save_model(ckpt_name, accelerator.unwrap_model(network), global_step, epoch)
 
                                 if args.save_state:
-                                    train_utils.save_and_remove_state_stepwise(args, accelerator, global_step)
+                                    if perf.enabled:
+                                        perf.stage("save_state")
+                                    train_utils.save_and_remove_state_stepwise(args, accelerator, global_step + step_offset)
 
                                 remove_step_no = train_utils.get_remove_step_no(args, global_step)
                                 if remove_step_no is not None:
-                                    remove_ckpt_name = train_utils.get_step_ckpt_name(args.output_name, remove_step_no)
+                                    remove_ckpt_name = train_utils.get_step_ckpt_name(args.output_name, remove_step_no + step_offset)
                                     remove_model(remove_ckpt_name)
                         optimizer_train_fn()
 
@@ -2277,7 +2317,7 @@ class NetworkTrainer:
                     logs.update(loss_metrics)
                     logs.update(grad_metrics)
                     logs.update(self.extra_step_logs(args, logs))
-                    accelerator.log(logs, step=global_step)
+                    accelerator.log(logs, step=global_step + step_offset)
 
                 if global_step >= args.max_train_steps:
                     break
@@ -2286,7 +2326,7 @@ class NetworkTrainer:
 
             if len(accelerator.trackers) > 0:
                 logs = {"loss/epoch": loss_recorder.moving_average}
-                accelerator.log(logs, step=epoch + 1)
+                accelerator.log(logs, step=epoch + 1 + epoch_offset)
 
             accelerator.wait_for_everyone()
 
@@ -2295,16 +2335,18 @@ class NetworkTrainer:
             if args.save_every_n_epochs is not None:
                 saving = (epoch + 1) % args.save_every_n_epochs == 0 and (epoch + 1) < num_train_epochs
                 if is_main_process and saving:
-                    ckpt_name = train_utils.get_epoch_ckpt_name(args.output_name, epoch + 1)
+                    ckpt_name = train_utils.get_epoch_ckpt_name(args.output_name, epoch + 1 + epoch_offset)
                     save_model(ckpt_name, accelerator.unwrap_model(network), global_step, epoch + 1)
 
                     remove_epoch_no = train_utils.get_remove_epoch_no(args, epoch + 1)
                     if remove_epoch_no is not None:
-                        remove_ckpt_name = train_utils.get_epoch_ckpt_name(args.output_name, remove_epoch_no)
+                        remove_ckpt_name = train_utils.get_epoch_ckpt_name(args.output_name, remove_epoch_no + epoch_offset)
                         remove_model(remove_ckpt_name)
 
                     if args.save_state:
-                        train_utils.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1)
+                        if perf.enabled:
+                            perf.stage("save_state")
+                        train_utils.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1 + epoch_offset)
 
             if should_sample_at_epoch_end(global_step, last_sampled_step):
                 _do_sample(epoch + 1, global_step)
@@ -2321,11 +2363,22 @@ class NetworkTrainer:
         accelerator.end_training()
         optimizer_eval_fn()
 
+        final_name = args.output_name
+        if continued:
+            final_name = train_utils.get_epoch_ckpt_name(args.output_name, num_train_epochs + epoch_offset).removesuffix(".safetensors")
         if is_main_process and (args.save_state or args.save_state_on_train_end):
-            train_utils.save_state_on_train_end(args, accelerator)
+            if perf.enabled:
+                perf.stage("save_state")
+            if continued:
+                from copy import copy
+                final_args = copy(args)
+                final_args.output_name = final_name
+                train_utils.save_state_on_train_end(final_args, accelerator)
+            else:
+                train_utils.save_state_on_train_end(args, accelerator)
 
         if is_main_process:
-            ckpt_name = train_utils.get_last_ckpt_name(args.output_name)
+            ckpt_name = train_utils.get_last_ckpt_name(final_name)
             save_model(ckpt_name, network, global_step, num_train_epochs, force_sync_upload=True)
 
             logger.info("model saved.")

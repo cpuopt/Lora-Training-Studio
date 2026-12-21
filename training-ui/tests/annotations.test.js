@@ -53,13 +53,23 @@ for (const kind of ['agy', 'codex']) test(kind + ' receives the image and effort
     settings.prompts.find(p => p.id === settings.prompt_id).output_format = 'both';
     configure(service, { prompts: settings.prompts, provider_id: kind, provider_model: 'v', effort: 'low' });
     const job = await service.start({ directory, nl: true, booru: false, vlm_concurrency: 16 });
-    assert.equal(job.options.vlm_concurrency, 2);
+    assert.equal(job.options.vlm_concurrency, 16);
     assert.equal((await finish(service, job.id)).succeeded, 1);
     assert.equal(calls[1].kind, kind);
     assert.equal(calls[1].request.reasoning_effort, 'low');
     assert.match(JSON.stringify(calls[1]), /data:image\/jpeg;base64,/);
     assert.ok(!JSON.stringify(calls).includes('secret-fixture-key'));
     assert.equal((await fs.readFile(path.join(directory, 'one.txt'), 'utf8')).trim(), 'blue\nBlue square');
+    for (const name of ['two.png', 'three.png', 'four.png']) await fs.writeFile(path.join(directory, name), PNG);
+    const gate = deferred();
+    let started = 0;
+    service.caption = async () => { started++; await gate.promise; return 'Updated'; };
+    const queued = await service.start({ directory, nl: true, booru: false, vlm_concurrency: 3 });
+    try {
+        await until(() => started >= 3);
+        assert.equal(service.get(queued.id).vlm_active, 3);
+    } finally { gate.resolve(); }
+    assert.equal((await finish(service, queued.id)).succeeded, 4);
     service.providers.save({ id: kind, name: kind, enabled: false });
     await assert.rejects(service.start({ directory, booru: false, nl: true }), /停用/);
 });
@@ -87,6 +97,27 @@ async function until(condition) {
     const deadline = Date.now() + 3000;
     while (!condition()) { if (Date.now() > deadline) throw Error('Condition not reached'); await new Promise(resolve => setTimeout(resolve, 2)); }
 }
+test('VLM-only jobs keep the writer lock without reserving local compute', async t => {
+    const { service, directory } = await fixture(t, { isBusy: () => true });
+    configure(service);
+    const caption = deferred();
+    service.caption = () => caption.promise;
+    const request = { directory, nl: true, booru: false };
+    await assert.rejects(service.start({ ...request, booru: true }), { status: 409 });
+    service.maintenance = { status: 'running' };
+    const pending = service.start(request);
+    assert.equal(service.localBusy(), true);
+    service.maintenance.status = 'completed';
+    assert.equal(service.localBusy(), false);
+    await assert.rejects(service.start(request), { status: 409 });
+    const job = await pending;
+    assert.equal(service.busy(), true);
+    assert.equal(service.localBusy(), false);
+    await assert.rejects(service.start(request), { status: 409 });
+    caption.resolve('Description.');
+    assert.equal((await finish(service, job.id)).succeeded, 1);
+    assert.equal(service.busy(), false);
+});
 test('all tags are saved and the tagger exit is awaited before any VLM request', async t => {
     const { service, directory } = await fixture(t); configure(service);
     await fs.writeFile(path.join(directory, 'two.png'), PNG);
@@ -226,7 +257,7 @@ test('simultaneous starts and training conflict are rejected, same-stem images c
     const first = service.start({ directory, nl: true });
     await assert.rejects(service.start({ directory, nl: true }), error => error.status === 409);
     const snapshot = await first; await finish(service, snapshot.id);
-    service.isBusy = () => true; await assert.rejects(service.start({ directory, nl: true }), error => error.status === 409);
+    service.isBusy = () => true; await assert.rejects(service.start({ directory, booru: true }), error => error.status === 409);
     service.isBusy = () => false;
     await fs.writeFile(path.join(directory, 'one.jpg'), PNG);
     await assert.rejects(service.start({ directory, nl: true }), /同名/);

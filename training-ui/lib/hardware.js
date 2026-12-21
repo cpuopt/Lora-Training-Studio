@@ -11,7 +11,7 @@ function getCpuUsagePct() {
     const cpus = os.cpus();
     if (!prevCpuInfo) {
         prevCpuInfo = cpus;
-        return 0;
+        return null;
     }
     let totalDelta = 0, idleDelta = 0;
     cpus.forEach((cpu, i) => {
@@ -96,6 +96,27 @@ function runSingleFlightProbe(state, spawnChild, timeoutMs, parseResult) {
 
 const cpuTempProbeState = { pending: false };
 const gpuStatsProbeState = { pending: false };
+const pcieProbeState = { pending: false };
+
+function parsePcieStats(stdout) {
+    const rates = new Map();
+    const rate = value => /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : null;
+    for (const line of stdout.split(/\r?\n/)) {
+        const [index, rx, tx] = line.trim().split(/\s+/);
+        if (!/^\d+$/.test(index)) continue;
+        rates.set(Number(index), { pcieRxMBps: rate(rx), pcieTxMBps: rate(tx) });
+    }
+    return rates;
+}
+
+function getPcieStats() {
+    return runSingleFlightProbe(
+        pcieProbeState,
+        () => spawn('nvidia-smi', ['dmon', '-s', 't', '-c', '1'], { windowsHide: true }),
+        1500,
+        parsePcieStats
+    );
+}
 
 function getCpuTemp() {
     return runSingleFlightProbe(
@@ -134,7 +155,7 @@ function getGpuStats() {
     return runSingleFlightProbe(
         gpuStatsProbeState,
         () => spawn('nvidia-smi', [
-            '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit',
+            '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid',
             '--format=csv,noheader,nounits'
         ], { windowsHide: true }),
         3000,
@@ -143,15 +164,12 @@ function getGpuStats() {
 
             return stdout.trim().split('\n').map(line => {
                 const parts = line.split(',').map(s => s.trim());
+                const value = i => /^\d+(\.\d+)?$/.test(parts[i]) ? Math.round(Number(parts[i])) : null;
                 return {
                     index: parseInt(parts[0]),
                     name: parts[1],
-                    util: parseInt(parts[2]) || 0,
-                    memUsed: parseInt(parts[3]) || 0,
-                    memTotal: parseInt(parts[4]) || 0,
-                    temp: parseInt(parts[5]) || 0,
-                    powerDraw: Math.round(parseFloat(parts[6])) || 0,
-                    powerLimit: Math.round(parseFloat(parts[7])) || 0
+                    util: value(2), memUsed: value(3), memTotal: value(4), temp: value(5),
+                    powerDraw: value(6), powerLimit: value(7), uuid: parts[8]
                 };
             });
         }
@@ -160,26 +178,50 @@ function getGpuStats() {
 
 // wss       - WebSocket.Server instance
 // getActiveGpus - () => { [gpuIndex]: 'training'|'sampling' }
-function startHardwareMonitor(wss, getActiveGpus, getMemoryStatuses = () => []) {
-    setInterval(async () => {
-        if (wss.clients.size === 0) return;
+function startHardwareMonitor(wss, getActiveGpus, getMemoryStatuses = () => [], perf) {
+    const cache = {};
+    function probe(key, read, interval = 1000) {
+        const entry = cache[key] ||= { next: 0, failures: 0 };
+        if (entry.busy || entry.next > Date.now()) return;
+        entry.busy = true;
+        entry.next = Date.now() + interval;
+        Promise.resolve().then(read).catch(() => null).then(value => {
+            entry.busy = false;
+            if (value == null) {
+                entry.next = Date.now() + [2000,5000,15000,30000][Math.min(3,entry.failures++)];
+            } else Object.assign(entry, { value, time: Date.now(), failures: 0 });
+        });
+    }
+    return setInterval(() => {
+        if (!wss.clients.size && !perf?.active.size) { prevCpuInfo = null; return; }
+        probe('gpu', getGpuStats);
+        probe('pcie', getPcieStats);
+        probe('temp', getCpuTemp, 10000);
 
         const cpuPct = getCpuUsagePct();
         const totalMem = os.totalmem();
         const freeMem = os.freemem();
-        const [gpus, cpuTemp] = await Promise.all([getGpuStats(), getCpuTemp()]);
-
-        if (gpus === null) return;
+        const tsMs = Date.now();
+        const fresh = (key, ttl=3000) => tsMs - cache[key]?.time <= ttl ? cache[key].value : null;
+        const gpus = (fresh('gpu') || []).map(g => ({ ...g }));
+        const cpuTemp = fresh('temp', 30000), pcie = fresh('pcie');
 
         const activeGpus = getActiveGpus();
         gpus.forEach(gpu => {
             gpu.activity = activeGpus[String(gpu.index)] || null;
+            const rates = pcie?.get(gpu.index);
+            gpu.pcieRxMBps = rates?.pcieRxMBps ?? null;
+            gpu.pcieTxMBps = rates?.pcieTxMBps ?? null;
         });
 
+        perf?.sample({ tsMs, cpu:cpuPct, cpuTemp, ramAvailableBytes: freeMem, ramTotalBytes: totalMem, gpus,
+            gpuTs:cache.gpu.time, pcieTs:cache.pcie.time });
+        if (!wss.clients.size) return;
         const payload = JSON.stringify({
             type: 'hw_stats',
             data: {
                 cpu: cpuPct,
+                tsMs, gpuTs:cache.gpu.time, pcieTs:cache.pcie.time,
                 cpuTemp,
                 ram: { total: totalMem, used: totalMem - freeMem },
                 gpus,
@@ -188,11 +230,11 @@ function startHardwareMonitor(wss, getActiveGpus, getMemoryStatuses = () => []) 
         });
 
         wss.clients.forEach(client => {
-            if (client.readyState === WebSocket.OPEN) {
+            if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 1024 * 1024) {
                 client.send(payload);
             }
         });
     }, HW_MONITOR_INTERVAL_MS);
 }
 
-module.exports = { startHardwareMonitor };
+module.exports = { startHardwareMonitor, parsePcieStats };

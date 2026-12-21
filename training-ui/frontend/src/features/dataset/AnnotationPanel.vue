@@ -13,7 +13,7 @@ import { createEtaTracker, formatFinish, formatRemaining } from './annotation-et
 const store = useEditorStore()
 // App keys the cached editor panels by project. In-flight saves keep this scope.
 const project = store.name!
-const disabled = computed(() => store.running || store.locked)
+const disabled = computed(() => store.loading || store.saving || (booru.value && store.running))
 const directory = ref('')
 const datasetPath = computed(() => directory.value.trim())
 const directoryStats = ref<{ images: number; tagged: number; described: number; unreadable: number } | null>(null)

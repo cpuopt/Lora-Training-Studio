@@ -18,6 +18,10 @@ lumina_vae_path = ""
 # Krea 2 Paths
 krea2_raw_path = ""
 krea2_turbo_path = ""
+krea2_raw_int8_path = ""
+krea2_raw_fp8_path = ""
+krea2_turbo_int8_path = ""
+krea2_turbo_fp8_path = ""
 krea2_text_encoder_path = ""
 krea2_vae_path = ""
 

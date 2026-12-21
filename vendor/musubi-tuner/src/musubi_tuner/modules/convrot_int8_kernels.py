@@ -338,7 +338,9 @@ if HAS_TRITON:
 
         # 3. Fused Epilogue (Dequantize & Bias)
         scale_a = tl.load(a_scale_ptr + offs_am)  # Vector [BLOCK_M]
-        scale_b = tl.load(b_scale_ptr)
+        # In backward, the per-output-channel scale is folded into dY before
+        # quantization. B is then Wq itself (stride_bk = K, stride_bn = 1).
+        scale_b = 1.0 if b_scale_ptr is None else tl.load(b_scale_ptr)
 
         c = accumulator.to(tl.float32)
         total_scale = scale_a[:, None] * scale_b
@@ -350,10 +352,99 @@ if HAS_TRITON:
 
         # 4. Store Result
         c_ptrs = c_ptr + stride_cm * offs_am_i64[:, None] + stride_cn * offs_bn[None, :]
-        c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
+        c_mask = ((pid_m * block_m + tl.arange(0, block_m))[:, None] < m) & (
+            (pid_n * block_n + tl.arange(0, block_n))[None, :] < n)
         tl.store(c_ptrs, c, mask=c_mask)
 
-    @triton.autotune(
+    def int8_backward(grad_out, wq, w_scale, groupsize, *, grad_down=None, lora_down=None):
+        """Compute ((dY * scale) @ Wq) @ H + grad_down @ lora_down, without repacking Wq."""
+        n, k = wq.shape
+        if grad_out.shape[-1] != n or w_scale.numel() not in (1, n) or k % groupsize:
+            raise ValueError("Incompatible ConvRot backward dimensions")
+        g = grad_out.reshape(-1, n)
+        m = g.shape[0]
+        if not m:
+            return grad_out.new_empty((*grad_out.shape[:-1], k))
+        # Keep the existing quantization and rounding order. The quantizer
+        # expects dense rows even when autograd supplies a strided gradient.
+        q, scale = triton_quantize_rowwise((g * w_scale.reshape(1, -1).to(g.dtype)).contiguous())
+        rotated = g.new_empty((m, k))
+
+        def grid(meta):
+            return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(k, meta["block_n"]),)
+
+        _int8_matmul_dequant_kernel[grid](
+            q, wq, rotated, scale, None, None, m, k, n,
+            q.stride(0), q.stride(1), wq.stride(0), wq.stride(1),
+            rotated.stride(0), rotated.stride(1), has_bias=False,
+        )
+        h = _build_hadamard(groupsize, device=g.device, dtype=g.dtype)
+        if grad_down is None and lora_down is None:
+            result = _rotate_activation(rotated, h, groupsize)
+        else:
+            result = _inverse_with_lora(rotated, h, groupsize, grad_down, lora_down)
+        return result.reshape(*grad_out.shape[:-1], k)
+
+    @triton.jit
+    def _lora_epilogue(base, left, right, rows, cols, rank,
+                       stride_lm, stride_lr, stride_rn, stride_rr,
+                       bm: tl.constexpr, bn: tl.constexpr, br: tl.constexpr):
+        # Both branches enter the residual add in compute dtype, like two
+        # separate linear operations. Only the rank-sized input is materialized.
+        acc = tl.zeros((bm, bn), dtype=tl.float32)
+        for start in range(0, rank, br):
+            r = start + tl.arange(0, br)
+            a = tl.load(left + rows[:, None] * stride_lm + r[None, :] * stride_lr,
+                        mask=r[None, :] < rank, other=0.0)
+            b = tl.load(right + cols[None, :] * stride_rn + r[:, None] * stride_rr,
+                        mask=r[:, None] < rank, other=0.0)
+            acc = tl.dot(a, b, acc)
+        return base.to(left.dtype.element_ty) + acc.to(left.dtype.element_ty)
+
+    @triton.jit
+    def _inverse_lora_kernel(rotated, h, left, right, dst, m, k, rank,
+                             stride_lm, stride_lr, stride_rn, stride_rr,
+                             gs: tl.constexpr, bm: tl.constexpr, bn: tl.constexpr,
+                             bk: tl.constexpr, br: tl.constexpr):
+        rows = tl.program_id(0) * bm + tl.arange(0, bm)
+        i = (rows % m).to(tl.int64)
+        cols = tl.program_id(1) * bn + tl.arange(0, bn)
+        group = (tl.program_id(1) * bn // gs) * gs
+        base = tl.zeros((bm, bn), dtype=tl.float32)
+        for start in range(0, gs, bk):
+            p = start + tl.arange(0, bk)
+            a = tl.load(rotated + i[:, None] * k + (group + p)[None, :])
+            b = tl.load(h + p[:, None] * gs + (cols % gs)[None, :])
+            base = tl.dot(a, b, base)
+        # dX_LoRA is already in the input basis. Never apply H to it.
+        result = _lora_epilogue(base, left, right, i, cols, rank,
+                                stride_lm, stride_lr, stride_rn, stride_rr, bm, bn, br)
+        tl.store(dst + i[:, None] * k + cols[None, :], result, mask=rows[:, None] < m)
+
+    def _lora_inputs(left, right, m, n, ref):
+        if left is None or right is None or left.ndim != 2 or right.ndim != 2:
+            raise ValueError("Expected a pair of two-dimensional LoRA matrices")
+        rank = left.shape[1]
+        if rank < 1 or left.shape[0] != m or right.shape != (n, rank):
+            raise ValueError("Incompatible LoRA matrix shapes")
+        if left.device != ref.device or right.device != ref.device or ref.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("Fused LoRA requires same-device FP16 or BF16 compute")
+        return left.to(ref.dtype), right.to(ref.dtype), rank
+
+    def _inverse_with_lora(rotated, h, gs, grad_down, lora_down):
+        m, k = rotated.shape
+        left, right, rank = _lora_inputs(grad_down, lora_down.T if lora_down is not None else None, m, k, rotated)
+        if gs not in (16, 64, 256):
+            return _rotate_activation(rotated, h, gs) + left @ right.T
+        out = torch.empty_like(rotated)
+        bm, bn = 64, min(64, gs)
+        _inverse_lora_kernel[(triton.cdiv(m, bm), k // bn)](
+            rotated, h, left, right, out, m, k, rank, *left.stride(), *right.stride(),
+            gs, bm, bn, min(32, gs), 16 if rank <= 16 else 32,
+        )
+        return out
+
+    _tune_per_row = triton.autotune(
         configs=[
             triton.Config({"block_m": 128, "block_n": 256, "block_k": 64, "group_size_m": 8}, num_stages=3, num_warps=8),
             triton.Config({"block_m": 64, "block_n": 256, "block_k": 32, "group_size_m": 8}, num_stages=4, num_warps=4),
@@ -390,6 +481,8 @@ if HAS_TRITON:
         block_k: tl.constexpr,
         group_size_m: tl.constexpr,
         has_bias: tl.constexpr,
+        left=None, right=None, rank=0, stride_lm=0, stride_lr=0, stride_rn=0, stride_rr=0,
+        br: tl.constexpr = 32,
     ):
         """
         Computes: C = ((A * B) * (scale_a[:, None] * scale_b[None, :])) + bias
@@ -439,10 +532,17 @@ if HAS_TRITON:
             bias = tl.load(bias_ptr + offs_bn)
             c = c + bias[None, :]
 
+        if left is not None:
+            c = _lora_epilogue(c, left, right, offs_am_i64, offs_bn, rank,
+                               stride_lm, stride_lr, stride_rn, stride_rr, block_m, block_n, br)
+
         # 4. Store Result
         c_ptrs = c_ptr + stride_cm * offs_am_i64[:, None] + stride_cn * offs_bn[None, :]
-        c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
+        c_mask = ((pid_m * block_m + tl.arange(0, block_m))[:, None] < m) & (
+            (pid_n * block_n + tl.arange(0, block_n))[None, :] < n)
         tl.store(c_ptrs, c, mask=c_mask)
+
+    _per_row_tuned = _tune_per_row(_int8_matmul_dequant_per_row_kernel)
 
     def int8_linear(
         x: torch.Tensor,
@@ -452,6 +552,9 @@ if HAS_TRITON:
         out_dtype: torch.dtype = torch.bfloat16,
         convrot: bool = False,
         convrot_groupsize: int = 256,
+        *,
+        x_down: torch.Tensor | None = None,
+        lora_up: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """INT8 linear layer using fused Triton kernel.
 
@@ -465,6 +568,8 @@ if HAS_TRITON:
             out_dtype: Output dtype.
             convrot: If True, apply online activation rotation.
             convrot_groupsize: Group size for Hadamard rotation.
+            x_down: Optional [M, R] projection of the ORIGINAL input, including dropout.
+            lora_up: Optional [N, R] LoRA up weight with multiplier folded in.
 
         Returns:
             Result tensor [..., N].
@@ -500,8 +605,19 @@ if HAS_TRITON:
         def grid(meta):
             return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
 
-        if is_per_channel:
-            _int8_matmul_dequant_per_row_kernel[grid](
+        if x_down is not None or lora_up is not None:
+            left, right, rank = _lora_inputs(x_down, lora_up, m, n, output)
+            if not is_per_channel:
+                weight_scale = weight_scale.expand(n).contiguous()
+            # Avoid autotuning every new LoRA rank and sequence length.
+            _int8_matmul_dequant_per_row_kernel[(triton.cdiv(m, 64) * triton.cdiv(n, 128),)](
+                x_int8, weight, output, x_scale, weight_scale, bias_ptr, m, n, k,
+                *x_int8.stride(), weight.stride(1), weight.stride(0), *output.stride(),
+                64, 128, 64, 8, has_bias, left, right, rank, *left.stride(), *right.stride(),
+                16 if rank <= 16 else 32, num_warps=4, num_stages=3,
+            )
+        elif is_per_channel:
+            _per_row_tuned[grid](
                 a_ptr=x_int8,
                 b_ptr=weight,
                 c_ptr=output,
@@ -544,3 +660,4 @@ if HAS_TRITON:
 else:
     triton_quantize_rowwise = None
     int8_linear = None
+    int8_backward = None

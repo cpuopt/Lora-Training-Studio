@@ -35,6 +35,7 @@ export const useEditorStore = defineStore('editor', () => {
   const queued = computed(() => name.value !== null && trainingQueue.value.pending.includes(name.value))
   const logs = ref('')
   const hardware = ref<any>(null)
+  const perfDelta = ref<any>(null)
   const connected = ref(false)
   const runtimeTick = ref(0)
   const configSnapshot = ref('{}'), datasetSnapshot = ref('{}'), promptSnapshot = ref('[]')
@@ -245,6 +246,7 @@ export const useEditorStore = defineStore('editor', () => {
           return
         }
         if (!name.value || msg.job !== name.value) return
+        if (msg.type === 'perf.delta') { perfDelta.value = msg; return }
         if (msg.type === 'log') logs.value = (logs.value + msg.data).slice(-500000)
         if (msg.type === 'status') {
           running.value = msg.data !== 'idle'
@@ -267,7 +269,7 @@ export const useEditorStore = defineStore('editor', () => {
     socket?.close(); socket = null; connected.value = false
   }
   return { name, config, dataset, architecture, prompts, negativePrompt, jobs, registry, globalConfig, gpus, error, fieldErrors, notice,
-    loading, saving, running, phase, operation, trainingQueue, queued, logs, hardware, connected, runtimeTick, dirty, globalDirty, locked,
+    loading, saving, running, phase, operation, trainingQueue, queued, logs, hardware, perfDelta, connected, runtimeTick, dirty, globalDirty, locked,
     touch, initialize, loadJobs, selectJob, clearJob, validate, save, discard, saveGlobal, createJob, cloneJob, deleteJob,
     refreshStatus, startTraining, stopTraining, dispose }
 })

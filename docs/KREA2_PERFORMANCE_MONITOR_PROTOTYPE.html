@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Krea 2 · 性能分析交互原型</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1018;color:#e3edf8;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1240px;margin:auto;padding:26px}header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}h1{font-size:23px;margin:6px 0}h2{font-size:15px;margin:0 0 14px}small,.muted{color:#99aec5;font-size:12px}button,.badge{border:1px solid #34435a;border-radius:7px;padding:7px 12px;background:#151e2d;color:inherit;font:inherit;cursor:pointer}button[aria-pressed=true],button:hover{background:#16354a;color:#83e5fa;border-color:#3388a6}.badge{color:#efc27e;cursor:default;font-size:12px}nav{justify-content:flex-start;margin:18px 0}.grid{display:grid;grid-template-columns:266px 1fr;gap:16px}.card{padding:17px;background:#111a27;border:1px solid #243247;border-radius:12px;margin-bottom:14px}.row{margin:9px 0}.row span{color:#a2b6cc}b{font-weight:600}strong{font-size:22px;display:block}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.stats .card{padding:13px}.track{height:6px;background:#28354a;border-radius:8px;margin:8px 0 16px}.track div{height:100%;border-radius:8px}#chart{width:100%;display:block;cursor:crosshair}#note{border-left:3px solid var(--accent);line-height:1.8}#title{color:var(--accent)}input{width:100%;accent-color:#65d7cb}button:focus-visible,input:focus-visible{outline:2px solid #facc83}section{min-width:0}hr{border:0;border-top:1px solid #263348;margin:16px 0}@media(max-width:900px){.grid{grid-template-columns:1fr}aside{order:2}.stats{grid-template-columns:1fr 1fr}main{padding:12px}.card{padding:12px}strong{font-size:18px}}
+</style>
+<main>
+<header><div><small>KREA 2　/　控制台　/　性能分析</small><h1>训练诊断 <span class="badge">离线原型 · 全部为模拟数据</span></h1></div><div class="muted">演示任务　demo_01　 ·　GPU 0　 ·　单卡 16 GiB</div></header>
+<nav aria-label="演示场景"><button>正常训练</button><button>长步停顿</button><button>VAE 解码峰值</button><button>采集缺口</button></nav>
+<div class="grid"><aside><div class="card"><h2>GPU 0　<small>RTX 4070 Ti SUPER</small></h2><div id="gpu"></div></div>
+<div class="card"><h2>训练进程　<small>PID 1234</small></h2><div id="proc"></div><small>Windows 进程值覆盖所有适配器。共享内存增长无法单独证明换页。</small></div>
+<div class="card"><h2>系统资源</h2><div id="host"></div></div></aside>
+<section><div class="stats" id="stats"></div>
+<div class="card"><div class="row"><b>阶段与资源时间轴</b><small>相对时间 · 近 180 秒 · 每秒一个样本</small></div>
+<svg id="chart" viewBox="0 0 820 350" role="img" aria-label="四条同步资源曲线，使用下方滑块选择时间"></svg>
+<input id="time" aria-label="选中时间（秒）" type="range" min="0" max="180" value="146">
+<div class="row"><small>点击曲线或使用方向键逐秒查看</small><button id="back">定位场景关键点</button></div></div>
+<div class="card" id="note" aria-live="polite"><b id="title"></b><div id="body"></div></div>
+</section></div></main>
+<script>
+const el=id=>document.getElementById(id), time=el('time'), chart=el('chart'), buttons=[...document.querySelectorAll('nav button')];
+let mode=1;
+const pos=[145,146,114,105],col=['#65d7cb','#f0bb71','#bea2ff','#f0bb71'];
+const row=(k,v)=>'<div class="row"><span>'+k+'</span><b>'+v+'</b></div>';
+const val=(n,u='',digits=1)=>n==null?'—':n.toFixed(digits)+' '+u;
+const stat=(k,v)=>'<div class="card"><small>'+k+'</small><strong>'+v+'</strong></div>';
+function sample(t){
+ const slow=mode===1&&t>=70&&t<160, prev=mode===2&&t>=70&&t<140,vae=prev&&t>=108&&t<120,gap=mode===3&&t>=92&&t<122;
+ const a=Math.sin(t*.42),b=Math.sin(t*.16),phase=slow?'反向传播未返回':prev?t<82?'加载 Turbo':t<108?'Turbo 去噪':vae?'VAE 解码':'恢复 RAW':'训练更新';
+ const g={mem:vae?15.85:slow?15.65:prev?11+b:13.5+.35*b,shared:vae?3+(t-108)*.8:slow?3.2+.1*b:.45+.1*a,rx:slow?17+1.3*b:vae?9+a:4+2*a,tx:slow?5+a:vae?7+b:1+.6*b,power:slow?70+3*a:vae?165+7*b:238+19*a,util:slow?99:91+5*b};
+ if(gap)for(const k in g)g[k]=null;
+ return {...g,phase,slow,prev,vae,gap,t}
+}
+const x=t=>124+680*t/180;
+function plot(t){
+ let s='',data=Array.from({length:181},(_,i)=>sample(i));
+ const text=(x,y,v,color='#9db2ca')=>'<text x="'+x+'" y="'+y+'" fill="'+color+'" font-size="13">'+v+'</text>';
+ for(let i=0;i<=180;i+=30)s+='<path d="M'+x(i)+' 24v294" stroke="#29384b"/>'+text(x(i)-10,340,i+'s');
+ s+=text(0,19,'阶段');
+ for(let i=0;i<180;i++){const p=data[i];s+='<rect x="'+x(i)+'" y="7" width="4" height="12" fill="'+(p.slow?'#dc9856':p.vae?'#bea2ff':p.prev?'#538bce':'#338e89')+'"/>'}
+ ;[['整卡 GiB','mem',16,'#65d7cb'],['共享 GiB','shared',16,'#bea2ff'],['RX / TX GB/s','rx',25,'#78baff'],['功耗 W','power',320,'#efbc71']].forEach(([name,key,max,c],j)=>{
+ let y=90+75*j;s+=text(0,y-30,name,c)+text(0,y-10,'0 – '+max)+(j===2?text(70,y-10,'TX','#f097aa'):'')+'<path d="M124 '+y+'h680" stroke="#35445b"/>';
+ for(let k of j===2?['rx','tx']:[key]){
+ let d='',move=true;for(const p of data){if(p[k]==null){move=true;continue} d+=(move?'M':'L')+x(p.t).toFixed(2)+' '+(y-p[k]/max*57).toFixed(2);move=false}
+ s+='<path d="'+d+'" fill="none" stroke="'+(k==='tx'?'#f097aa':c)+'" stroke-width="2"/>'
+ }});
+ chart.innerHTML=s+'<path stroke="#eff6ff" stroke-dasharray="4 3" d="M'+x(t)+' 0v320"/>';
+}
+function draw(){
+ const t=+time.value,p=sample(t),warn=p.slow&&t-70>60,step=488+Math.floor((t-(mode===1?Math.min(90,Math.max(0,t-70)):mode===2?Math.min(70,Math.max(0,t-70)):0))/10);
+ document.documentElement.style.setProperty('--accent',p.gap||p.slow||p.vae?col[mode]:col[0]);
+ el('stats').innerHTML=stat('当前阶段 · '+t+'s',p.phase)+stat('累计已完成',step+' 步')+stat('历史基线 P50', '10.0 s')+stat('历史 P95 · 100 步','10.9 s');
+ el('gpu').innerHTML=row('整卡显存',val(p.mem,'/ 16 GiB'))+'<div class="track"><div style="background:#65d7cb;width:'+((p.mem||0)/16*100)+'%"></div></div>'+row('利用率',val(p.util,'%',0))+row('功耗',val(p.power,'W',0))+row('温度',p.gap?'—':p.slow?'42 °C':'63 °C')+'<hr>'+row('PCIe 读取 RX',val(p.rx,'GB/s'))+row('PCIe 写入 TX',val(p.tx,'GB/s'));
+ el('proc').innerHTML=row('专用',p.gap?'—':val(p.mem-.52,'GiB'))+row('共享',val(p.shared,'GiB'))+row('活跃张量',val(p.vae?14.2:11.8,'GiB'))+row('预留',val(p.vae?15.1:12.9,'GiB'));
+ el('host').innerHTML=row('CPU','24 %')+row('可用 RAM','32.4 GiB')+row('输出卷剩余','116 GiB');
+ el('title').textContent=p.gap?'R06 · GPU 探针缺测':p.slow?(warn?'R01 · 更新未完成':'观察中')+' · 尝试第 496 步 · '+(t-70)+' 秒':p.vae?'解码区间 · 共享内存上升':p.prev?'训练内预览 · 单独计时':'训练更新 · 正常';
+ el('body').textContent=p.gap?'保留主机与训练器读数。GPU 曲线断开，不把空值当成零。':p.slow?'最后上报反向传播，GPU 计时尚未返回。整卡余量低且 PCIe 接收升高。请对比交换等待与分配重试，现有信息无法确认换页。':p.vae?'比较进入、峰值和恢复后的进程用量。此区间计入整轮耗时，排除在训练步分位数之外。':p.prev?'阶段切换单独计时，累计训练步保持不变。':'所选时间点无活动告警。历史基线取演示窗口之前的 100 步。';
+ plot(t)
+}
+function select(i){mode=i;buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));time.value=pos[i];draw()}
+buttons.forEach((b,i)=>b.onclick=()=>select(i));time.oninput=draw;el('back').onclick=()=>select(mode);
+chart.onclick=e=>{time.value=Math.max(0,Math.min(180,Math.round(((e.clientX-chart.getBoundingClientRect().left)/chart.getBoundingClientRect().width*820-124)*180/680)));draw()};
+select(1)
+</script></html>

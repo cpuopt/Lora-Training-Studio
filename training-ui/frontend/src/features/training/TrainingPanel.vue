@@ -42,6 +42,7 @@ const fp8 = computed({
     if (value) {
       t.value.convrot_int8 = false
       t.value.convrot_int8_bwd = 'bf16'
+      t.value.convrot_lora_fusion = false
     }
   },
 })
@@ -54,7 +55,22 @@ const convrot = computed({
       t.value.fp8_scaled = false
     } else {
       t.value.convrot_int8_bwd = 'bf16'
+      t.value.convrot_lora_fusion = false
     }
+  },
+})
+const lastVramGuardMode = ref<'auto' | 'custom'>('auto')
+const vramGuardMode = computed<'auto' | 'custom' | 'off'>({
+  get: () => (model.value.vram_guard_mode ?? 'auto') as 'auto' | 'custom' | 'off',
+  set: value => {
+    if (value !== 'off') lastVramGuardMode.value = value
+    model.value.vram_guard_mode = value
+  },
+})
+const vramGuardEnabled = computed({
+  get: () => vramGuardMode.value !== 'off',
+  set: enabled => {
+    vramGuardMode.value = enabled ? lastVramGuardMode.value : 'off'
   },
 })
 const multi = computed(() => (String(store.config.gpu_ids || '').trim() ? String(store.config.gpu_ids).split(',').filter(Boolean).length : store.gpus.length) > 1)
@@ -171,7 +187,7 @@ function focusField(field: string) {
         <div class="tt-fields">
           <label class="field" data-tt-field="duration_unit"><span class="field-label-row">Duration Unit<FieldHelp field="duration_unit" label="Duration Unit" /></span><select v-model="duration"><option value="epochs">Epochs</option><option value="steps">Steps</option></select></label>
           <template v-if="duration === 'epochs'">
-            <Field :object="t" field="max_train_epochs" label="Max Epochs" type="number" :min="1" :fallback="20" data-tt-field="max_train_epochs" />
+            <Field :object="t" field="max_train_epochs" :label="krea ? '目标总轮数' : 'Max Epochs'" type="number" :min="1" :fallback="20" data-tt-field="max_train_epochs" />
             <Field :object="t" field="save_every_n_epochs" label="Save Every N Epochs" type="number" :min="1" :fallback="1" data-tt-field="save_every_n_epochs" />
           </template>
           <template v-else>
@@ -191,6 +207,7 @@ function focusField(field: string) {
             <label class="field field-check" data-tt-field="fp8_scaled"><span><input v-model="fp8" type="checkbox" /> Dynamic Scaled FP8 <FieldHelp field="fp8_scaled" label="Dynamic Scaled FP8" /></span><small class="muted">使用原始 bf16 模型文件；与 ConvRot INT8 互斥。</small></label>
             <label class="field field-check" data-tt-field="convrot_int8"><span><input v-model="convrot" type="checkbox" /> DiT ConvRot INT8 <FieldHelp field="convrot_int8" label="DiT ConvRot INT8" /></span><small class="muted">同等显存减半，Triton 融合 INT8 GEMM 通常快于 FP8；与 Dynamic Scaled FP8 互斥。</small></label>
             <Field v-if="t.convrot_int8" :object="t" field="convrot_int8_bwd" label="ConvRot INT8 Backward" type="select" :options="Krea2.CONVROT_BWD_MODES" fallback="bf16" data-tt-field="convrot_int8_bwd" />
+            <Field v-if="t.convrot_int8 && n.network_module === Krea2.MODULE" :object="t" field="convrot_lora_fusion" label="ConvRot LoRA 融合（实验）" type="boolean" :fallback="false" data-tt-field="convrot_lora_fusion" />
             <label class="field" data-tt-field="attention"><span class="field-label-row">Attention<FieldHelp field="attention" label="Attention" /></span><select v-model="attention"><option value="sdpa">SDPA</option><option value="flash">FlashAttention</option><option value="xformers">xformers</option></select></label>
             <Field :object="t" field="split_attn" label="Split Attention" type="boolean" :fallback="false" data-tt-field="split_attn" />
             <Field :object="model" field="text_encoder_batch_size" label="Text Encoder Cache Batch" type="number" :min="1" :fallback="1" data-tt-field="text_encoder_batch_size" />
@@ -232,6 +249,28 @@ function focusField(field: string) {
           </template>
           <label class="field" data-tt-field="activation_offload"><span class="field-label-row">Activation Offload<FieldHelp field="activation_offload" label="Activation Offload" /></span><select v-model="offload" :disabled="fsdp"><option value="none">None</option><option value="cpu">CPU Offload</option><option v-if="!krea" value="unsloth">Unsloth Offload</option></select><small class="muted">需要 Gradient Checkpointing；Anima 与手动 Block Swap 互斥。</small></label>
         </div>
+
+        <template v-if="krea">
+          <div class="tt-col-head tt-subhead">
+            <h2>显存保护</h2>
+            <span class="tt-col-meta">{{ vramGuardMode === 'off' ? '已关闭' : vramGuardMode === 'custom' ? '自定义' : '自动' }}</span>
+          </div>
+          <div class="tt-fields">
+            <label class="field field-check" data-tt-field="vram_guard_enabled"><span><input v-model="vramGuardEnabled" type="checkbox" /> 启用 Windows VRAM Guard <FieldHelp field="vram_guard_enabled" label="启用 Windows VRAM Guard" /></span><small class="muted">仅对 Krea 2 训练进程生效，防止 Windows WDDM 静默换页降速。</small></label>
+            <div class="field" data-tt-field="vram_guard_mode">
+              <span class="field-label-row">策略<FieldHelp field="vram_guard_mode" label="策略" /></span>
+              <div class="vram-radios" role="radiogroup" aria-label="显存保护策略">
+                <label class="vram-radio"><input v-model="vramGuardMode" type="radio" name="vram_guard_mode" value="auto" /> 自动</label>
+                <label class="vram-radio"><input v-model="vramGuardMode" type="radio" name="vram_guard_mode" value="custom" /> 自定义</label>
+                <label class="vram-radio"><input v-model="vramGuardMode" type="radio" name="vram_guard_mode" value="off" /> 关闭</label>
+              </div>
+              <small class="muted">自动：取显存上限与（启动可用显存 − 最低预留）的较小值；自定义：直接按显存上限生效。</small>
+            </div>
+            <Field :object="model" field="vram_guard_max_percent" label="显存上限 (%)" type="number" :min="25" :max="98" :step="1" :fallback="92" :disabled="vramGuardMode === 'off'" data-tt-field="vram_guard_max_percent" />
+            <Field :object="model" field="vram_guard_reserve_mb" label="最低预留 (MiB)" type="number" :min="0" :max="8192" :step="64" :fallback="512" :disabled="vramGuardMode === 'off'" data-tt-field="vram_guard_reserve_mb" />
+            <Field :object="model" field="cuda_alloc_max_split_size_mb" label="max_split_size_mb（实验）" type="number" :min="0" :max="4096" :step="32" :fallback="0" help="0 为关闭（默认仅启用 garbage_collection_threshold:0.8，仅作用于训练进程）；仅在确认存在严重显存碎片时尝试（如 128）。" data-tt-field="cuda_alloc_max_split_size_mb" />
+          </div>
+        </template>
       </section>
 
       <section class="tt-col" aria-label="Caching & Timesteps">
@@ -253,3 +292,19 @@ function focusField(field: string) {
     </div>
   </fieldset>
 </template>
+
+<style scoped>
+.vram-radios {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 4px 0;
+}
+.vram-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+</style>

@@ -122,6 +122,7 @@ class AnnotationService {
         this.jobs = new Map(); this.active = null; this.maintenance = null;
     }
     busy() { return !!this.active || this.maintenance?.status === 'running'; }
+    localBusy() { return !!this.active?.options.booru || this.maintenance?.status === 'running'; }
     profile() {
         const file = path.join(this.base, 'selected-runtime.json');
         return fs.existsSync(file) ? runtimeProfile(JSON.parse(fs.readFileSync(file, 'utf8')).profile) : 'cpu';
@@ -137,7 +138,7 @@ class AnnotationService {
             installed: !!receipt && fs.existsSync(pythonAt(this.environment(profile))), providers: receipt?.providers || [],
             check: fs.existsSync(checkFile) ? JSON.parse(fs.readFileSync(checkFile, 'utf8')) : null };
     }
-    idle() { if (this.busy() || this.isBusy()) fail('请先等待标注、环境操作、训练或采样结束', 409); }
+    idle() { if (this.localBusy() || this.isBusy()) fail('请先等待本地打标、环境操作、训练或采样结束', 409); }
     settingsFile(directory, project) {
         if (project !== undefined && project !== null) {
             if (typeof project !== 'string' || !project.trim() || project.length > 256) fail('项目标识无效');
@@ -211,7 +212,8 @@ class AnnotationService {
         const profile = this.profile(), environments = Object.keys(RUNTIMES).map(id => this.environmentStatus(id)), current = environments.find(e => e.profile === profile);
         return { model: MODEL, repository: 'SmilingWolf/wd-eva02-large-tagger-v3', environment: current.path, profile, environments,
             installed: current.installed, downloaded: ['model.onnx', 'selected_tags.csv'].every(n => fs.existsSync(path.join(this.models, n))),
-            model_directory: this.models, provider: current.check?.provider || null, task: this.maintenance, active_job: this.active?.id || null };
+            model_directory: this.models, provider: current.check?.provider || null, task: this.maintenance,
+            active_job: this.active?.id || null, local_job: !!this.active?.options.booru };
     }
     async command(command, args, task, signal) {
         if (signal?.aborted) fail('操作已取消');
@@ -317,9 +319,10 @@ class AnnotationService {
         return stats;
     }
     async start(body) {
-        this.idle();
+        if (this.active) fail('请先等待当前打标任务结束', 409);
+        if (body.booru === true) this.idle();
         // Reserve before asynchronous discovery so two starts cannot race.
-        this.active = { id: 'scanning' };
+        this.active = { id: 'scanning', options: { booru: body.booru === true } };
         try {
             if (body.booru !== true && body.nl !== true) fail('请至少启用一个标注通道');
             const options = { booru: body.booru === true, nl: body.nl === true,
@@ -346,7 +349,6 @@ class AnnotationService {
                 const missing = missingPlaceholders(preset.system, activeUser, settings.prompt_variables);
                 if (missing.length) fail(`请先填写提示词占位符：${missing.map(name => `{${name}}`).join('、')}`);
             }
-            if (options.nl && settings.kind && settings.kind !== 'openai') options.vlm_concurrency = Math.min(2, options.vlm_concurrency);
             if (options.booru && (!this.environmentStatus(options.runtime_profile).installed || !this.status().downloaded)) fail('请先在设置中安装所选环境并下载 EVA02 模型');
             const scan = await this.scan(body.directory, body.recursive === true);
             if (!scan.images.length) fail('该目录没有支持的图片');

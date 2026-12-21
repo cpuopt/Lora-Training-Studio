@@ -6,7 +6,17 @@ vi.mock('@/stores/editor',()=>({useEditorStore:()=>state.store}))
 vi.mock('@/services/api',()=>({api:state.api,jobUrl:(name:string,suffix='')=>`/api/jobs/${name}${suffix}`}))
 vi.mock('@/components/forms/ConfigField.vue',()=>({default:{props:['object','field','label'],template:'<label>{{label}}<input :value="object[field]" @input="object[field]=$event.target.value"/></label>'}}))
 import SettingsPanel from './SettingsPanel.vue'
-beforeEach(()=>{state.store=reactive({globalConfig:{},registry:{architectures:{}},saveGlobal:vi.fn().mockResolvedValue(undefined)});state.api.mockReset().mockResolvedValue({installed:true})})
+beforeEach(()=>{state.store=reactive({globalConfig:{},registry:{architectures:{}},saveGlobal:vi.fn().mockResolvedValue(undefined)});state.api.mockReset().mockImplementation(async (url:string)=>url==='/api/annotations/providers'?[]:{installed:true})})
+it('edits Krea 2 RAW and Turbo paths independently for all three precisions',async()=>{
+  const keys=['raw','turbo'].flatMap(base=>['','_int8','_fp8'].map(suffix=>`krea2_${base}${suffix}_path`))
+  state.store.registry.architectures.krea2={display_name:'Krea 2',global_paths:Object.fromEntries(keys.map(key=>[key,{label:key}]))}
+  const wrapper=mount(SettingsPanel);await flushPromises()
+  for(const key of keys) await wrapper.findAll('label').find(l=>l.text()===key)!.find('input').setValue(key+'.safetensors')
+  await wrapper.findAll('button').find(b=>b.text()==='保存全局设置')!.trigger('click');await flushPromises()
+  expect(state.store.saveGlobal).toHaveBeenCalledOnce()
+  expect(state.store.globalConfig.model_paths).toEqual(Object.fromEntries(keys.map(key=>[key,key+'.safetensors'])))
+  wrapper.unmount()
+})
 it('can open without a job and leaves absent global sections untouched until editing',async()=>{
   const wrapper=mount(SettingsPanel);await flushPromises()
   expect(state.store.globalConfig).toEqual({})

@@ -20,6 +20,20 @@ from musubi_tuner.utils.safetensors_utils import load_safetensors
 logger = logging.getLogger(__name__)
 
 
+def configure_vae_decode(vae, device, width, height, mode="auto", num_images=1):
+    """Select decoding per prompt because the same VAE serves mixed resolutions."""
+    tiled = mode == "tiled" or (
+        mode == "auto" and torch.device(device).type == "cuda"
+        and width * height * num_images >= 1024**2
+        and torch.cuda.get_device_properties(device).total_memory <= 16 * 1024**3
+    )
+    if tiled:
+        vae.enable_tiling(512, 512, 384, 384)
+    else:
+        vae.disable_tiling()
+    logger.info("Krea 2 VAE decode: %s (%dx%d)", "tiled 512" if tiled else "full", width, height)
+
+
 # Dynamic fp8 quantization scope for the DiT: the per-block (SingleStreamBlock) attention
 # and SwiGLU Linear weights — the heavy, repeated compute, matching the LoRA target. The
 # modulation (`mod.lin`) is a raw nn.Parameter and the RMSNorm scales must stay in compute
@@ -60,6 +74,7 @@ def load_krea2_dit(
     lora_multipliers: Optional[list] = None,
     convrot_int8: bool = False,
     convrot_int8_bwd: str = "bf16",
+    prequantized_fp8: bool = False,
 ) -> SingleStreamDiT:
     """Build the K2 single-stream MMDiT on meta and load weights (assign=True).
 
@@ -97,7 +112,23 @@ def load_krea2_dit(
         dit = SingleStreamDiT(config, attn_mode=attn_mode, split_attn=split_attn)
 
     quantized = fp8_scaled or convrot_int8
-    if quantized or has_lora:
+    if prequantized_fp8:
+        if quantized or has_lora:
+            raise ValueError("Pre-quantized FP8 requires runtime adapters and no dynamic quantization")
+        sd = load_safetensors(dit_path, device=loading_device, disable_mmap=True)
+        scales = [key for key in sd if key.endswith(".weight_scale")]
+        if not scales:
+            raise ValueError("Expected a scaled FP8 checkpoint with .weight_scale tensors")
+        for key in scales:
+            module = key.removesuffix(".weight_scale")
+            weight = sd[module + ".weight"]
+            scale = sd.pop(key)
+            if weight.dtype != torch.float8_e4m3fn or scale.shape not in ((), (1,), (weight.shape[0], 1)):
+                raise ValueError(f"Unsupported scaled FP8 format at {module}")
+            sd[module + ".scale_weight"] = scale.to(dtype)
+        apply_fp8_monkey_patch(dit, sd, use_scaled_mm=False)
+        dit.load_state_dict(sd, strict=True, assign=True)
+    elif quantized or has_lora:
         # Single load path that merges LoRA (if any) into the base weights and optionally
         # quantizes the per-block Linears (scaled fp8 or ConvRot int8). Targets/excludes only
         # apply when quantizing; without quantization the weights are merged and cast to

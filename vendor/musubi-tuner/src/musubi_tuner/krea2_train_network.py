@@ -13,9 +13,15 @@ blocks (--compile).
 import argparse
 import gc
 import itertools
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from safetensors import safe_open
 from typing import Optional
 
 import torch
+from musubi_tuner.training.perf_recorder import perf
 import torch.nn.functional as F
 from accelerate import Accelerator
 from safetensors.torch import load_file
@@ -43,9 +49,235 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
 
+def _empty_host_cache():
+    fn = getattr(getattr(torch, "_C", None), "_host_emptyCache", None)
+    if fn is not None:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _configure_windows_vram_guard(device=None):
+    """Cap PyTorch's CUDA allocator below physical VRAM on Windows WDDM.
+
+    Windows WDDM silently falls back to shared system RAM over PCIe instead of returning
+    OOM to cudaMalloc, preventing PyTorch's caching allocator from reclaiming unused
+    segments. Capping the process fraction forces internal GC before WDDM evicts hot
+    training segments into shared memory.
+
+    Modes (via K2_VRAM_GUARD_MODE):
+      - "auto" (default): min(max_percent / 100, (free - reserve_mb) / total); never
+        clamps upward above available VRAM.
+      - "custom": uses max_percent / 100 directly (with a warning if above free - reserve).
+      - "off": disables capping.
+    """
+    if sys.platform != "win32" or os.environ.get("K2_DISABLE_VRAM_CAP") == "1":
+        return None
+    if not torch.cuda.is_available():
+        return None
+    try:
+        idx = torch.cuda.current_device() if device is None else torch.device(device).index
+        if idx is None:
+            idx = torch.cuda.current_device()
+        override = os.environ.get("K2_CUDA_MEMORY_FRACTION")
+        mode = os.environ.get("K2_VRAM_GUARD_MODE", "auto").strip().lower()
+        if override:
+            mode = "custom"
+            max_fraction = max(0.25, min(0.98, float(override)))
+        else:
+            max_percent = float(os.environ.get("K2_VRAM_GUARD_MAX_PERCENT", "92"))
+            max_fraction = max(0.25, min(0.98, max_percent / 100.0))
+        if mode == "off":
+            logger.info("Windows WDDM VRAM guard: disabled by configuration")
+            return None
+        if mode not in ("auto", "custom"):
+            logger.warning("Windows WDDM VRAM guard: unknown mode %r, falling back to auto", mode)
+            mode = "auto"
+
+        reserve_mb = max(0.0, float(os.environ.get("K2_VRAM_GUARD_RESERVE_MB", "512")))
+        reserve_bytes = int(reserve_mb * 1024**2)
+        free_bytes, total_bytes = torch.cuda.mem_get_info(idx)
+        if total_bytes <= 0:
+            return None
+
+        if mode == "auto":
+            safe_bytes = free_bytes - reserve_bytes
+            if safe_bytes <= 0:
+                logger.warning(
+                    "Windows WDDM VRAM guard: startup free VRAM (%.2f GiB) is not above reserve (%.0f MiB); "
+                    "please close other GPU applications or increase blocks_to_swap. Skipping allocator cap.",
+                    free_bytes / 2**30,
+                    reserve_mb,
+                )
+                return None
+            fraction = min(max_fraction, safe_bytes / total_bytes)
+            if safe_bytes < total_bytes * 0.5:
+                logger.warning(
+                    "Windows WDDM VRAM guard: low startup free VRAM (%.2f / %.2f GiB); capping allocator to "
+                    "%.2f GiB (%.1f%%). Free other GPU applications or increase blocks_to_swap if OOM occurs.",
+                    free_bytes / 2**30,
+                    total_bytes / 2**30,
+                    total_bytes * fraction / 2**30,
+                    fraction * 100.0,
+                )
+        else:
+            fraction = max_fraction
+            available_after_reserve = max(0, free_bytes - reserve_bytes)
+            if total_bytes * fraction > available_after_reserve:
+                logger.warning(
+                    "Windows WDDM VRAM guard (custom): configured cap %.2f GiB (%.1f%%) exceeds startup free VRAM "
+                    "minus %.0f MiB reserve (%.2f GiB); WDDM may still spill to shared memory under pressure.",
+                    total_bytes * fraction / 2**30,
+                    fraction * 100.0,
+                    reserve_mb,
+                    available_after_reserve / 2**30,
+                )
+
+        torch.cuda.set_per_process_memory_fraction(fraction, idx)
+        logger.info(
+            "Windows WDDM VRAM guard (%s): capped PyTorch CUDA allocator on cuda:%d to %.1f%% "
+            "(%.2f / %.2f GiB; startup free %.2f GiB, reserve %.0f MiB)",
+            mode,
+            idx,
+            fraction * 100.0,
+            total_bytes * fraction / 2**30,
+            total_bytes / 2**30,
+            free_bytes / 2**30,
+            reserve_mb,
+        )
+        return fraction
+    except Exception as exc:
+        logger.warning("Failed to configure Windows WDDM VRAM guard: %s", exc)
+        return None
+
+
+@contextmanager
+def offload_for_vae(model, device, enabled, *, park_raw=False):
+    """Park frozen DiT parameters without changing block-swap ownership or adapter identity."""
+    if not enabled or torch.device(device).type != "cuda":
+        yield
+        return
+
+    offloader = getattr(model, "offloader", None)
+    excluded = set()
+    if offloader is not None and getattr(model, "blocks_to_swap", 0):
+        if hasattr(offloader, "is_stream"):
+            offloader.copier.sync()
+            # Streaming weights alias CPU masters or reusable GPU ring slots.
+            for i, block in enumerate(model.blocks):
+                if offloader.is_stream[i]:
+                    excluded.update(id(p) for p in block.parameters())
+        else:
+            for index in list(offloader.futures):
+                offloader.wait_for_block(index)
+    torch.cuda.synchronize(device)
+    parked = []
+    buffers = []
+    release_ring = park_raw and getattr(offloader, "ring_param", None) is not None
+    label = "RAW -> Turbo" if park_raw else "VAE decode"
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            if release_ring:
+                # Rebind streamed layers to their CPU masters before releasing GPU slots.
+                for i in offloader.stream_idx:
+                    offloader._bind(i, offloader.cpu_master[i])
+                offloader.ring_param = offloader.ring_flat = None
+                offloader.in_slot = [None] * offloader.B
+                if hasattr(offloader.copier, "release_staging"):
+                    offloader.copier.release_staging()
+                excluded.clear()
+            if park_raw:
+                for module in model.modules():
+                    for name, buf in module.named_buffers(recurse=False):
+                        if buf.is_cuda:
+                            buffers.append((module, name, buf.device))
+                            module._buffers[name] = buf.cpu()
+            for param in model.parameters():
+                if param.requires_grad or not param.is_cuda or id(param) in excluded:
+                    continue
+                original = param.device
+                param.data = param.data.cpu()
+                parked.append((param, original))
+        clean_memory_on_device(device)
+        if park_raw:
+            _empty_host_cache()
+        logger.info("%s: parked %.2f GiB of frozen DiT weights on CPU", label, sum(p.nbytes for p, _ in parked) / 2**30)
+        yield
+    finally:
+        perf.stage("restore_raw" if park_raw else "restore_dit")
+        with torch.inference_mode(False), torch.no_grad():
+            for param, original in parked:
+                param.data = param.data.to(original)
+            for module, name, original in buffers:
+                module._buffers[name] = module._buffers[name].to(original)
+            if release_ring:
+                model.prepare_block_swap_before_forward()
+        logger.info("%s: restored DiT weights", label)
+
+
 class Krea2NetworkTrainer(NetworkTrainer):
+    def train(self, args):
+        perf.start(torch.cuda, "init")
+        _configure_windows_vram_guard()
+        # Resolve the target before building the dataloader and LR scheduler.
+        # Keep the caller's configuration in cumulative epochs.
+        args = argparse.Namespace(**vars(args))
+        self.resume_epoch_offset = self.resume_step_offset = 0
+        self._resume_weights = None
+        weights_only = getattr(args, "resume_mode", "full") == "weights"
+        if weights_only and (not args.resume or args.resume_from_huggingface or args.network_weights):
+            raise ValueError("仅权重续训需要一个本地续训来源，不能同时指定 network_weights。")
+        if args.resume:
+            if args.resume_from_huggingface and args.max_train_epochs is not None:
+                raise ValueError("请先将远程续训状态和对应权重下载到本地，以确认已完成的轮数。")
+        if args.resume and not args.resume_from_huggingface:
+            state = Path(args.resume)
+            checkpoint = state if state.is_file() else state.with_name(state.name.removesuffix("-state") + ".safetensors")
+            if not weights_only and not state.is_dir():
+                raise ValueError("完整续训需要指定训练状态目录。")
+            metadata = {}
+            if checkpoint.is_file():
+                with safe_open(checkpoint, framework="pt", device="cpu") as f:
+                    metadata = f.metadata() or {}
+                self.resume_epoch_offset = int(metadata.get("ss_epoch", 0))
+                self.resume_step_offset = int(metadata.get("ss_steps", 0))
+            if weights_only:
+                if not {"ss_epoch", "ss_steps"} <= metadata.keys() or min(self.resume_epoch_offset, self.resume_step_offset) < 0:
+                    raise ValueError(f"仅权重续训需要包含 ss_epoch 和 ss_steps 的检查点：{checkpoint}")
+                # Prefer the FP32 training copy when a state directory was selected.
+                self._resume_weights = state / "model.safetensors" if state.is_dir() else checkpoint
+                if not self._resume_weights.is_file():
+                    raise ValueError(f"找不到训练权重：{self._resume_weights}")
+                # Keep the source state protected from automatic retention cleanup.
+                args.resume = str(checkpoint.with_name(checkpoint.stem + "-state"))
+            if args.max_train_epochs is not None:
+                if not metadata.get("ss_epoch") or self.resume_epoch_offset < 0:
+                    raise ValueError(f"无法确认已完成的轮数，请检查续训状态对应的权重及 ss_epoch 字段：{checkpoint}")
+                target = args.max_train_epochs
+                if target <= self.resume_epoch_offset:
+                    logger.warning("已完成 %d 轮，已达到目标 %d 轮，跳过训练。", self.resume_epoch_offset, target)
+                    return
+                args.max_train_epochs = target - self.resume_epoch_offset
+                logger.info("Krea 2 已完成 %d 轮，目标 %d 轮，本次训练 %d 轮。",
+                            self.resume_epoch_offset, target, args.max_train_epochs)
+            if not (self.resume_epoch_offset or self.resume_step_offset):
+                logger.warning("No cumulative epoch/step metadata for %s; using a separate output name", state)
+                import uuid
+                args.output_name += "-resume-" + uuid.uuid4().hex[:8]
+            logger.info("Krea 2 resume: completed %d epochs, %d steps",
+                        self.resume_epoch_offset, self.resume_step_offset)
+        return super().train(args)
+
+    def resume_from_local_or_hf_if_specified(self, accelerator, args):
+        if self._resume_weights is not None:
+            # The adapter was loaded before optimizer creation. Do not restore RNG or optimizer state.
+            return False
+        return super().resume_from_local_or_hf_if_specified(accelerator, args)
+
     def __init__(self):
         super().__init__()
+        self._resume_weights = None
         self.vae_frame_stride = 1  # single image
         # M1 (resident) weight stashes for RAW-train / Turbo-sample. Both None when unused or
         # in M2 (per-validation streaming) mode; built lazily on the first sample step.
@@ -86,6 +318,10 @@ class Krea2NetworkTrainer(NetworkTrainer):
             raise ValueError("--convrot_int8 is not supported together with --turbo_dit yet; omit one of them.")
         if args.convrot_int8_bwd == "int8" and not args.convrot_int8:
             raise ValueError("--convrot_int8_bwd int8 requires --convrot_int8.")
+        if getattr(args, "convrot_lora_fusion", False) and (
+            not args.convrot_int8 or args.network_module not in ("musubi_tuner.networks.lora_krea2", "networks.lora_krea2")
+        ):
+            raise ValueError("--convrot_lora_fusion requires --convrot_int8 and the Krea 2 LoRA network (not LoKr).")
         # RAW-train / Turbo-sample: the recommended K2 LoRA workflow is to train on the RAW
         # checkpoint and run inference on the distilled Turbo. --turbo_dit (a full separate
         # Turbo checkpoint) swaps the base weights to Turbo for sample generation (the trainee
@@ -184,8 +420,7 @@ class Krea2NetworkTrainer(NetworkTrainer):
         sample parameters (no encoder) and the trainer's DiT + Qwen-Image VAE. CFG (standard
         uncond + scale*(cond-uncond)) is enabled when a negative prompt is present and cfg_scale > 1
         (musubi convention).
-        Resolution-aware mu time-shift uses the K2 raw defaults (y1=0.5, y2=1.15); the distilled
-        (turbo) fixed-mu schedule is not wired here.
+        RAW uses resolution-aware mu; Turbo uses fixed mu=1.15.
         """
         model = transformer  # SingleStreamDiT
         device = accelerator.device
@@ -228,10 +463,19 @@ class Krea2NetworkTrainer(NetworkTrainer):
         # resolution-aware mu interpolation. --turbo_dit swaps in that checkpoint directly;
         # --turbo_lora is a rank-extracted delta between the released raw/turbo checkpoints, so
         # it approximates the same fixed-mu weights. Pin mu for either.
-        turbo_mu = 1.15 if (args.turbo_dit or getattr(args, "turbo_lora", None)) else None
+        turbo_mu = 1.15 if (args.turbo_dit or getattr(args, "turbo_lora", None) or getattr(args, "preview_turbo_dit", None)) else None
         ts = krea2_sampling.timesteps(img.shape[1], sample_steps, x1, x2, y1=0.5, y2=1.15, mu=turbo_mu)
+        preview_path = getattr(args, "preview_turbo_dit", None) or args.turbo_dit or args.dit
+        logger.info(
+            "Krea 2 preview: base=%s file=%s steps=%d CFG=%.2f (%s) mu=%s size=%dx%d",
+            "RAW + Turbo LoRA" if getattr(args, "turbo_lora", None) else ("Turbo" if turbo_mu else "RAW"),
+            Path(preview_path).name, len(ts) - 1, cfg if do_cfg else 1.0, "on" if do_cfg else "off",
+            turbo_mu if turbo_mu is not None else "resolution-aware", width, height,
+        )
 
-        for tcurr, tprev in tqdm(zip(ts[:-1], ts[1:]), total=len(ts) - 1, desc="Denoising steps"):
+        perf.stage("denoise", total=len(ts) - 1)
+        for i, (tcurr, tprev) in enumerate(tqdm(zip(ts[:-1], ts[1:]), total=len(ts) - 1, desc="Denoising steps")):
+            perf.emit("progress", index=i + 1, total=len(ts) - 1)
             t = torch.full((1,), tcurr, dtype=img.dtype, device=device)
             cond = model(img=img, context=txt, t=t, pos=pos, mask=mask)
             if do_cfg:
@@ -245,15 +489,22 @@ class Krea2NetworkTrainer(NetworkTrainer):
         latent = rearrange(img, "b (h w) (c ph pw) -> b c (h ph) (w pw)", ph=patch, pw=patch, h=lat_h // patch, w=lat_w // patch)
         latent = latent.unsqueeze(2)  # (1, C, 1, H, W)
 
-        vae.to(device)
-        vae.eval()
-        with torch.no_grad():
-            pixels = vae.decode_to_pixels(latent.to(vae.dtype))  # (1, C, H, W) in [0, 1]
-        vae.to("cpu")
-        clean_memory_on_device(device)
+        krea2_utils.configure_vae_decode(vae, device, width, height)
+        if getattr(args, "sample_offload_dit", False):
+            perf.stage("park_dit")
+        with offload_for_vae(model, device, getattr(args, "sample_offload_dit", False)):
+            perf.stage("vae")
+            try:
+                vae.to(device)
+                vae.eval()
+                with torch.no_grad():
+                    pixels = vae.decode_to_pixels(latent.to(vae.dtype)).cpu()
+            finally:
+                vae.to("cpu")
+                clean_memory_on_device(device)
 
-        pixels = pixels.unsqueeze(2).to(torch.float32).cpu()  # (1, C, 1, H, W) for the grid saver
-        return pixels
+        perf.stage("write")
+        return pixels.unsqueeze(2).float()  # (1, C, 1, H, W) for the grid saver
 
     # region RAW-train / Turbo-sample (base-weight swap)
 
@@ -341,11 +592,102 @@ class Krea2NetworkTrainer(NetworkTrainer):
 
     def _build_network(self, args, accelerator, transformer, vae, weight_dtype):
         network = super()._build_network(args, accelerator, transformer, vae, weight_dtype)
+        if (network is not None and getattr(args, "resume", None) and not getattr(args, "resume_from_huggingface", False)
+                and args.network_module.endswith(".lora_krea2")):
+            # Check identities as well as shapes before restoring optimizer slots.
+            source = self._resume_weights or Path(args.resume) / "model.safetensors"
+            expected = {layer.lora_name + ".lora_down.weight": layer.lora_down.weight.shape[0]
+                        for layer in network.unet_loras}
+            with safe_open(str(source), framework="pt", device="cpu") as f:
+                saved = {key: f.get_slice(key).get_shape()[0] for key in f.keys() if key.endswith(".lora_down.weight")}
+            if saved != expected:
+                raise ValueError(f"续训来源与当前 LoRA 选层或 Rank 不一致（来源 {len(saved)} 层，当前 {len(expected)} 层）。"
+                                 "请恢复原设置，或关闭续训开始新训练。")
+        if network is not None and getattr(args, "convrot_lora_fusion", False):
+            # Mark only the trainable adapter. Inference adapters are constructed separately.
+            for lora in network.unet_loras:
+                lora.convrot_lora_fusion = True
+            logger.info("Krea 2: experimental ConvRot LoRA fusion requested (backward=%s)", args.convrot_int8_bwd)
+        if network is not None and self._resume_weights is not None:
+            network.load_state_dict(load_file(str(self._resume_weights), device="cpu"), strict=True)
+            logger.info("Krea 2 weights-only resume from %s; using fresh optimizer and scheduler", self._resume_weights)
         if network is not None and getattr(args, "turbo_lora", None):
             self._build_turbo_lora_network(args, accelerator, transformer)
         return network
 
+    def _load_preview_turbo(self, args, raw, device):
+        from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+        from musubi_tuner.networks import lokr
+        from musubi_tuner.utils.lora_utils import detect_network_type
+
+        logger.info("Loading training preview Turbo from %s", args.preview_turbo_dit)
+        preset = args.preview_prequantized
+        if preset == "int8":
+            from musubi_tuner.modules.convrot_int8_utils import has_comfy_quant_tensors
+            if not has_comfy_quant_tensors([args.preview_turbo_dit]):
+                raise ValueError("Expected a ComfyUI ConvRot INT8 Turbo checkpoint")
+        turbo = krea2_utils.load_krea2_dit(
+            args.preview_turbo_dit, device=device, loading_device="cpu" if args.blocks_to_swap else device,
+            attn_mode=raw.attn_mode, split_attn=raw.split_attn,
+            convrot_int8=preset == "int8" or (not preset and args.convrot_int8),
+            fp8_scaled=not preset and args.fp8_scaled, prequantized_fp8=preset == "fp8",
+        )
+        turbo.eval().requires_grad_(False)
+        if args.blocks_to_swap:
+            turbo.enable_block_swap(args.blocks_to_swap, BlockSwapConfig.from_args(args, device, supports_backward=False))
+            turbo.move_to_device_except_swap_blocks(device)
+        else:
+            turbo.to(device)
+        # Use live weights even when the preview cadence differs from checkpoint saves.
+        perf.stage("adapter")
+        sd = self._preview_network.state_dict()
+        module = lokr if detect_network_type(sd) == "lokr" else lora_krea2
+        adapter = module.create_arch_network_from_weights(1.0, sd, unet=turbo, for_inference=True)
+        if not adapter.unet_loras:
+            raise ValueError("No training adapter layers matched Turbo")
+        adapter.apply_to(None, turbo, apply_text_encoder=False, apply_unet=True)
+        adapter.load_state_dict(sd, strict=True)
+        adapter.eval().requires_grad_(False).to(device)
+        return turbo, adapter
+
+    def sample_images(self, accelerator, args, epoch, steps, sample_resources, transformer, sample_parameters, dit_dtype):
+        if not getattr(args, "preview_turbo_dit", None):
+            return super().sample_images(accelerator, args, epoch, steps, sample_resources, transformer, sample_parameters, dit_dtype)
+        raw = accelerator.unwrap_model(transformer)
+        device = accelerator.device
+        devices = [device] if device.type == "cuda" else []
+        perf.stage("park_raw")
+        with torch.random.fork_rng(devices=devices), offload_for_vae(raw, device, True, park_raw=True):
+            turbo = adapter = None
+            try:
+                perf.stage("turbo")
+                turbo, adapter = self._load_preview_turbo(args, raw, device)
+                super().sample_images(accelerator, args, epoch, steps, sample_resources, turbo, sample_parameters, dit_dtype)
+            except BaseException as exc:
+                # A failed load or decode can otherwise retain the entire Turbo model
+                # through stack locals while RAW is being restored.
+                import traceback
+                traceback.clear_frames(exc.__traceback__)
+                raise
+            finally:
+                perf.stage("release_turbo")
+                copier = getattr(getattr(turbo, "offloader", None), "copier", None) if turbo is not None else None
+                if copier is not None:
+                    if hasattr(copier, "close"):
+                        copier.close()
+                    else:
+                        copier.sync()
+                del turbo, adapter
+                gc.collect()
+                clean_memory_on_device(device)
+                _empty_host_cache()
+
     def on_before_sample_images(self, accelerator, args, epoch, steps, vae, transformer, network, sample_parameters, dit_dtype):
+        if getattr(args, "preview_turbo_dit", None):
+            if args.turbo_dit or getattr(args, "turbo_lora", None):
+                raise ValueError("Choose only one Turbo preview source")
+            self._preview_network = accelerator.unwrap_model(network)
+            return
         if args.turbo_dit:
             # Swap RAW -> Turbo base weights for sample generation (LoRA stays hooked and
             # applies on top automatically).
@@ -385,6 +727,9 @@ class Krea2NetworkTrainer(NetworkTrainer):
             self._turbo_lora_network.set_enabled(True)
 
     def on_after_sample_images(self, accelerator, args, epoch, steps, vae, transformer, network, sample_parameters, dit_dtype):
+        if getattr(args, "preview_turbo_dit", None):
+            self._preview_network = None
+            return
         if args.turbo_dit:
             # Restore RAW base weights after sampling.
             model = accelerator.unwrap_model(transformer)
@@ -503,6 +848,10 @@ class Krea2NetworkTrainer(NetworkTrainer):
         vl_embed = batch["krea2_vl_embed"]  # list of (valid_len, num_layers, hidden)
         txt_seq_lens = [x.shape[0] for x in vl_embed]
         max_len = max(txt_seq_lens)
+        if perf.enabled:
+            perf.bucket = f"{lat_w * 8}x{lat_h * 8}"
+            perf.tokens = max_len
+            perf.emit("shape", bucket=perf.bucket, textTokens=max_len, imageTokens=h_ * w_)
         # pad along the sequence axis (dim 0): F.pad pads last dim first, so (0,0)x2 then (0, pad)
         vl_embed = [F.pad(x, (0, 0, 0, 0, 0, max_len - x.shape[0])) for x in vl_embed]
         context = torch.stack(vl_embed, dim=0).to(device=device, dtype=network_dtype)  # (B, max_len, L, D)
@@ -551,6 +900,16 @@ def krea2_setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         "--fp8_base/--fp8_scaled). Quantizes per-block Linears at load time with Hadamard rotation + int8; "
         "forward runs fused Triton int8 GEMM (requires triton / triton-windows; falls back to slower "
         "dequantized bf16 matmul without it).",
+    )
+    parser.add_argument("--sample_offload_dit", action="store_true", help="Park resident frozen DiT weights on CPU during preview VAE decode")
+    parser.add_argument("--resume_mode", choices=["full", "weights"], default="full",
+                        help="Restore full training state or only adapter weights and cumulative counters")
+    parser.add_argument("--preview_turbo_dit", help="Separate Turbo DiT for previews while RAW is on CPU")
+    parser.add_argument("--preview_prequantized", choices=["int8", "fp8"], default=None)
+    parser.add_argument(
+        "--convrot_lora_fusion",
+        action="store_true",
+        help="Experimentally fuse LoRA with ConvRot INT8 training GEMMs on eligible layers. BF16 backward fuses only forward.",
     )
     parser.add_argument(
         "--convrot_int8_bwd",

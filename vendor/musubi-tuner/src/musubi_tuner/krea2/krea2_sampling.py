@@ -7,6 +7,7 @@ import gc
 import math
 
 import torch
+from musubi_tuner.training.perf_recorder import perf
 from einops import rearrange, repeat
 from PIL import Image
 from tqdm import tqdm
@@ -193,7 +194,9 @@ def sample(
     img = x
     device_type = torch.device(device).type
     with torch.autocast(device_type=device_type, dtype=dtype):
-        for tcurr, tprev in tqdm(zip(ts[:-1], ts[1:]), total=len(ts) - 1, desc="sampling"):
+        perf.stage("denoise", total=len(ts) - 1)
+        for i, (tcurr, tprev) in enumerate(tqdm(zip(ts[:-1], ts[1:]), total=len(ts) - 1, desc="sampling")):
+            perf.emit("progress", index=i + 1, total=len(ts) - 1)
             t = torch.full((len(img),), tcurr, dtype=img.dtype, device=img.device)
             cond = model(img=img, context=txt, t=t, pos=pos, mask=mask)
             if cfg:
@@ -216,6 +219,7 @@ def sample(
     # Move the VAE to the latent's device for decode (it is kept on CPU otherwise to save VRAM),
     # then move it back to CPU so the next generation starts with the decode VRAM freed. The DiT
     # stays put on its device; the decode is expected to fit alongside it via fp8 / block swap.
+    perf.stage("vae")
     ae = ae.to(img.device)
     pixels = ae.decode_to_pixels(img.to(torch.bfloat16))
     ae = ae.to("cpu")

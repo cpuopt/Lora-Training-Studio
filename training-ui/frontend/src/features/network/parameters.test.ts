@@ -4,8 +4,10 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import Field from '@/components/forms/ConfigField.vue'
 import { Krea2 } from '@/domain/training'
+import { api } from '@/services/api'
 import { useEditorStore } from '@/stores/editor'
 import NetworkPanel from './NetworkPanel.vue'
+import KreaLayerEditor from './KreaLayerEditor.vue'
 import TrainingPanel from '../training/TrainingPanel.vue'
 import MultiGpuPanel from '../multi-gpu/MultiGpuPanel.vue'
 vi.mock('@/services/api', () => ({
@@ -26,6 +28,101 @@ function select(wrapper: VueWrapper, label: string) {
 
 describe('parameter components preserve complete documents', () => {
   beforeEach(() => { setActivePinia(createPinia()) })
+  it('supports Krea 2 presets, type overrides and individual filtered edits', async () => {
+    const store = useEditorStore()
+    store.architecture = 'krea2'; store.config = Krea2.defaults()
+    const n = store.config.network_arguments
+    const wrapper = mount(NetworkPanel)
+    const editor = wrapper.getComponent(KreaLayerEditor)
+    const preset = select(wrapper, '训练层预设')
+    for (const key of ['attn-mlp', 'attn-only', 'blocks', 'full']) {
+      await preset.setValue(key)
+      expect(n.layer_preset ?? 'full').toBe(key)
+      expect(editor.get('[role=status]').text()).toContain(Krea2.layerPreset(key).length + ' /')
+      expect(n.layer_selection).toBeUndefined()
+    }
+    await editor.get('[aria-label="attn.wq rank"]').setValue(8)
+    expect(n.layer_overrides['blocks.0.attn.wq']).toEqual({rank:8})
+    expect(n.layer_overrides['blocks.1.attn.wq']).toEqual({rank:8})
+    expect(editor.get('[aria-label="attn.wq alpha"]').attributes('placeholder')).toBe('8')
+    await select(wrapper, '配置模式').setValue('layer')
+    await editor.get('input[type=search]').setValue('blocks.0.attn.wq')
+    expect(editor.findAll('.row')).toHaveLength(1)
+    await editor.get('[aria-label="blocks.0.attn.wq alpha"]').setValue(4)
+    expect(n.layer_overrides['blocks.0.attn.wq']).toEqual({rank:8,alpha:4})
+    Krea2.validate(store.config)
+    await editor.get('[aria-label="blocks.0.attn.wq 训练"]').setValue(false)
+    expect(n.layer_preset).toBe('custom')
+    expect(n.layer_selection).not.toContain('blocks.0.attn.wq')
+    expect(n.layer_selection).toContain('blocks.1.attn.wq')
+    expect(n.layer_overrides['blocks.0.attn.wq']).toBeUndefined()
+    Krea2.validate(store.config)
+    await select(wrapper, '配置模式').setValue('type')
+    expect((editor.get('[aria-label="attn.wq 训练"]').element as HTMLInputElement).indeterminate).toBe(true)
+    await preset.setValue('attn-only')
+    expect(n.layer_selection).toBeUndefined()
+    await editor.get('button').trigger('click')
+    expect(n.layer_overrides).toBeUndefined()
+    expect(n.layer_preset).toBeUndefined()
+    wrapper.unmount()
+  })
+  it('keeps manual filters until explicitly cleared and respects locked state', async () => {
+    const store = useEditorStore()
+    store.config = Krea2.defaults()
+    const network = store.config.network_arguments
+    network.network_args = ['include_patterns=["attn"]', 'rank_dropout=0.1', 'exclude_patterns=["gate"]']
+    const wrapper = mount(KreaLayerEditor, {props:{network, disabled:true}})
+    expect(wrapper.find('select').exists()).toBe(false)
+    expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({disabled:false})
+    await wrapper.get('button').trigger('click')
+    expect(network.network_args).toEqual(['rank_dropout=0.1'])
+    await wrapper.findAll('button').find(b => b.text() === '取消当前结果')!.trigger('click')
+    expect(network.layer_selection).toEqual([])
+    expect(wrapper.get('[role=alert]').text()).toContain('至少选择')
+    await wrapper.setProps({disabled:true})
+    expect(wrapper.get('select').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('button,input[type=checkbox],input[type=number]').every(el => el.attributes('disabled') !== undefined)).toBe(true)
+    wrapper.unmount()
+  })
+  it('disables ConvRot LoRA fusion when switching a Krea 2 task to LoKr', async () => {
+    const store = useEditorStore()
+    store.architecture = 'krea2'; store.config = Krea2.defaults()
+    Object.assign(store.config.training_arguments, { fp8_base:false, fp8_scaled:false, convrot_int8:true, convrot_lora_fusion:true })
+    const wrapper = mount(NetworkPanel)
+    await select(wrapper, '训练层预设').setValue('attn-only')
+    await wrapper.get('[aria-label="attn.wq rank"]').setValue(4)
+    await select(wrapper,'Network Module').setValue(Krea2.LOKR_MODULE)
+    expect(wrapper.findComponent(KreaLayerEditor).exists()).toBe(false)
+    expect(store.config.network_arguments.layer_preset).toBeUndefined()
+    expect(store.config.network_arguments.layer_overrides).toBeUndefined()
+    expect(store.config.training_arguments.convrot_lora_fusion).toBe(false)
+    Krea2.validate(store.config)
+    wrapper.unmount()
+  })
+  it('selects the Krea resume source and mode from available state files', async () => {
+    const store = useEditorStore()
+    store.name = 'kana'; store.architecture = 'krea2'; store.config = Krea2.defaults()
+    vi.mocked(api).mockResolvedValueOnce([
+      { name:'a', file:'a.safetensors', state:null, epoch:12, steps:600 },
+      { name:'b', file:'b.safetensors', state:'b-state', epoch:18, steps:900 },
+    ])
+    const wrapper = mount(NetworkPanel)
+    await flushPromises()
+    const source = wrapper.get('#krea-resume-source')
+    const mode = select(wrapper,'续训模式')
+    await source.setValue('a.safetensors')
+    expect(store.config.network_arguments).toMatchObject({resume:'a.safetensors',resume_mode:'weights'})
+    expect(mode.find('option[value="full"]').attributes('disabled')).toBeDefined()
+    await source.setValue('b.safetensors')
+    expect(store.config.network_arguments).toMatchObject({resume:'b-state',resume_mode:'full'})
+    await mode.setValue('weights')
+    expect(store.config.network_arguments).toMatchObject({resume:'b-state',resume_mode:'weights'})
+    await source.setValue('')
+    expect(store.config.network_arguments.resume).toBeUndefined()
+    expect(store.config.network_arguments.resume_mode).toBe('full')
+    wrapper.unmount()
+  })
   it('reading defaults does not create omitted sections or overwrite values', async () => {
     const store = useEditorStore()
     store.config = { architecture:'lumina', training_arguments:{ learning_rate:0.0001, custom:0 } }

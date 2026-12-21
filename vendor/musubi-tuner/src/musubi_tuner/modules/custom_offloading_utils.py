@@ -6,6 +6,7 @@ import gc
 import time
 from typing import Optional
 import torch
+from musubi_tuner.training.perf_recorder import perf
 import torch.nn as nn
 
 
@@ -632,7 +633,10 @@ class _DirectCopier:
                 ev_a = torch.cuda.Event(enable_timing=True)
                 ev_b = torch.cuda.Event(enable_timing=True)
                 ev_a.record(self.copy_stream)
+            timing = perf.begin("h2d", self.copy_stream, key, src_flat.numel()) if perf.sampled else None
             dst_flat.copy_(src_flat, non_blocking=True)  # src is pinned -> async H2D
+            if timing:
+                perf.end(timing)
             if self.debug:
                 ev_b.record(self.copy_stream)
                 self._xfer[key] = (ev_a, ev_b)
@@ -652,6 +656,13 @@ class _DirectCopier:
     def reset(self):
         self._events.clear()
         self._xfer.clear()
+
+    def release_staging(self):
+        self.sync()
+        self.reset()
+
+    def close(self):
+        self.release_staging()
 
 
 class _StagedCopier:
@@ -692,7 +703,7 @@ class _StagedCopier:
             self._staging = [torch.empty(nbytes, dtype=torch.uint8).pin_memory(device=self.device) for _ in range(self.num_staging)]
             self._staging_free = [None] * self.num_staging
 
-    def _run(self, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event):
+    def _run(self, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event, key=None):
         # runs on the worker thread: pageable->pinned memcpy, then enqueue the async pinned->device H2D
         idx = self._rr
         self._rr = (idx + 1) % self.num_staging
@@ -712,7 +723,10 @@ class _StagedCopier:
                 ev_a = torch.cuda.Event(enable_timing=True)
                 ev_b = torch.cuda.Event(enable_timing=True)
                 ev_a.record(self.copy_stream)
+            timing = perf.begin("h2d", self.copy_stream, key, src_flat.numel()) if perf.sampled else None
             dst_flat.copy_(staging, non_blocking=True)  # pinned -> device, async
+            if timing:
+                perf.end(timing)
             if self.debug:
                 ev_b.record(self.copy_stream)
             done = self.copy_stream.record_event()  # H2D complete == this staging buffer is free again
@@ -721,7 +735,7 @@ class _StagedCopier:
 
     def submit(self, key, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event=None):
         self._ensure_staging(src_flat.numel())  # flat uint8 -> numel == byte size
-        self._futures[key] = self._pool.submit(self._run, dst_flat, src_flat, gate_event)
+        self._futures[key] = self._pool.submit(self._run, dst_flat, src_flat, gate_event, key)
 
     def wait(self, key):
         fut = self._futures.get(key)
@@ -750,6 +764,18 @@ class _StagedCopier:
         self._xfer.clear()
         if self._staging is not None:
             self._staging_free = [None] * self.num_staging
+
+    def release_staging(self):
+        self.reset()
+        self._staging = None
+        self._staging_free = None
+
+    def close(self):
+        self.release_staging()
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            self._pool = None
+            pool.shutdown(wait=True)
 
     def __del__(self):
         pool = getattr(self, "_pool", None)
@@ -1086,11 +1112,18 @@ class LoRAStreamOffloader:
             if self.debug:
                 self._cur[ctx]["self_heal"] += 1
             self._load(j, slot, ctx)
+        if perf.sampled:
+            wait_start = time.perf_counter()
         ev = self.copier.wait(block_idx)
+        if perf.sampled:
+            perf.host["submit_wait"] += (time.perf_counter() - wait_start) * 1000
         if ev is None:
             return
         if not self.debug:
+            timing = perf.begin("wait_" + ctx, block=block_idx) if perf.sampled else None
             torch.cuda.current_stream().wait_event(ev)  # compute waits for H2D (GPU-side, does not block CPU)
+            if timing:
+                perf.end(timing)
             return
         # debug: measure the actual GPU stall (idle time the compute stream spends on wait_event)
         s = torch.cuda.current_stream()

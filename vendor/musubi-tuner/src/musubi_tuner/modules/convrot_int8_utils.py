@@ -34,6 +34,7 @@ from musubi_tuner.modules.comfy_quant_utils import (
     COMFY_WEIGHT_SCALE_SUFFIX,
     decode_comfy_quant_spec,
 )
+from musubi_tuner.modules import convrot_int8_kernels as kernels
 from musubi_tuner.modules.convrot_int8_kernels import (
     HAS_TRITON,
     _build_hadamard,
@@ -341,7 +342,7 @@ class ConvRotInt8LinearFn(torch.autograd.Function):
         ctx.save_for_backward(wq, w_scale)
         ctx.groupsize = groupsize
         ctx.bwd_mode = bwd_mode
-        ctx.bias_needs_grad = bias is not None and bias.requires_grad
+        ctx.bias_needs_grad = ctx.needs_input_grad[3]
         return out
 
     @staticmethod
@@ -357,21 +358,89 @@ class ConvRotInt8LinearFn(torch.autograd.Function):
             if ctx.bwd_mode == "int8":
                 if not g2d.is_cuda:
                     raise RuntimeError("ConvRot INT8 backward mode 'int8' requires CUDA tensors")
-                # fold per-channel weight scale into g, then reuse the fused Triton GEMM
-                # (row-wise quant of g + int8 GEMM + dequant epilogue in one pipeline).
-                # transient int8 transpose of wq: [K, N], ~1 byte/param, freed after mm
-                g_scaled = g2d * w_scale.reshape(1, -1).to(g2d.dtype)
-                one = torch.ones(1, device=g2d.device, dtype=torch.float32)
-                gx_rot = int8_linear(g_scaled, wq.t().contiguous(), one, None, grad_out.dtype, False, gs)
+                grad_x = kernels.int8_backward(grad_out, wq, w_scale, gs)
             else:
-                # transient bf16 dequant of the rotated weight (stays in rotated basis)
-                w_rot = wq.to(grad_out.dtype) * w_scale.reshape(-1, 1).to(grad_out.dtype)
-                gx_rot = g2d @ w_rot  # [M, K]
-            h = _build_hadamard(gs, device=gx_rot.device, dtype=gx_rot.dtype)
-            grad_x = _rotate_activation(gx_rot, h, gs).reshape(*grad_out.shape[:-1], wq.shape[1])
+                grad_x = _dequant_backward(grad_out, wq, w_scale, gs)
 
         grad_bias = g2d.sum(dim=0) if ctx.bias_needs_grad else None
         return grad_x, None, None, grad_bias, None, None
+
+
+def _dequant_backward(grad, wq, scale, gs):
+    w_rot = wq.to(grad.dtype) * scale.reshape(-1, 1).to(grad.dtype)
+    h = _build_hadamard(gs, device=grad.device, dtype=grad.dtype)
+    return _rotate_activation(grad.reshape(-1, grad.shape[-1]) @ w_rot, h, gs).reshape(*grad.shape[:-1], wq.shape[1])
+
+
+class ConvRotInt8LoRAFunction(torch.autograd.Function):
+    """Frozen rotated base plus a trainable, unrotated LoRA. Inputs are already cast to compute dtype."""
+
+    @staticmethod
+    @torch.amp.custom_fwd(device_type="cuda")
+    def forward(ctx, x, wq, scale, bias, gs, mode, down, scaled_up, mask):
+        # Only the base path inside int8_linear rotates x. Keep the original x for dA.
+        flat = x.reshape(-1, x.shape[-1])
+        hidden = F.linear(flat, down)
+        if mask is not None:
+            hidden = hidden * mask
+        ctx.save_for_backward(x, wq, scale, down, scaled_up, hidden, mask)
+        ctx.gs, ctx.mode = gs, mode
+        return int8_linear(x, wq, scale.reshape(-1), bias, x.dtype, True, gs,
+                           x_down=hidden, lora_up=scaled_up)
+
+    @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
+    def backward(ctx, grad_out):
+        x, wq, scale, down, scaled_up, hidden, mask = ctx.saved_tensors
+        g = grad_out.reshape(-1, grad_out.shape[-1])
+        dx = da = db = None
+        if ctx.needs_input_grad[7]:
+            db = g.T @ hidden
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[6]:
+            dh = g @ scaled_up
+            if mask is not None:
+                dh = dh * mask
+            if ctx.needs_input_grad[6]:
+                da = dh.T @ x.reshape(-1, x.shape[-1])
+            if ctx.needs_input_grad[0]:
+                # dX = (g @ Wrot) @ H + dh @ A. Never rotate the LoRA contribution.
+                if ctx.mode == "int8":
+                    dx = kernels.int8_backward(grad_out, wq, scale, ctx.gs, grad_down=dh, lora_down=down)
+                else:
+                    dx = _dequant_backward(grad_out, wq, scale, ctx.gs)
+                    dx = dx + (dh @ down).reshape_as(dx)
+        dbias = g.sum(0) if ctx.needs_input_grad[3] else None
+        return dx, None, None, dbias, None, None, da, db, None
+
+
+def try_fused_lora(adapter, x):
+    """Only bypass the direct ConvRot patch, never an intervening adapter or another forward hook."""
+    base = getattr(adapter.org_forward, "__self__", None)
+    if (not HAS_TRITON or not torch.is_grad_enabled() or not x.is_cuda or not x.numel()
+            or getattr(adapter.org_forward, "__func__", None) is not convrot_int8_linear_forward_patch
+            or base.weight.requires_grad or adapter.rank_dropout == 1):
+        return None
+    down, up = adapter.lora_down.weight, adapter.lora_up.weight
+    autocast = torch.is_autocast_enabled("cuda")
+    dtype = torch.get_autocast_dtype("cuda") if autocast else x.dtype
+    if dtype not in (torch.float16, torch.bfloat16) or (not autocast and (down.dtype != dtype or up.dtype != dtype)):
+        return None
+    mask = None
+    factor = adapter.multiplier * adapter.scale
+    if adapter.dropout or adapter.rank_dropout:
+        mask = x.new_ones((*x.shape[:-1], adapter.lora_dim), dtype=dtype)
+        if adapter.dropout:
+            mask = F.dropout(mask, p=adapter.dropout)
+        if adapter.rank_dropout:
+            mask = mask * adapter._rank_dropout_mask(mask)
+            factor /= 1.0 - adapter.rank_dropout
+        mask = mask.reshape(-1, adapter.lora_dim)
+    # Cast and scale outside custom autograd so FP32 master weights receive their gradients.
+    scaled_up = up if factor == 1.0 else up * factor
+    bias = base.bias.to(dtype) if base.bias is not None else None
+    return ConvRotInt8LoRAFunction.apply(x.to(dtype), base.weight, base.scale_weight, bias,
+                                        base._convrot_groupsize, base._convrot_bwd_mode,
+                                        down.to(dtype), scaled_up.to(dtype), mask)
 
 
 def convrot_int8_linear_forward_patch(self: nn.Linear, x):

@@ -68,6 +68,19 @@ it('scans the selected path, ignores stale results and browses file details in t
   w.unmount()
 })
 
+it('allows only Captioner-only starts during training, including locked training projects', async () => {
+  Object.assign(state, { running: true, locked: true, loading: false, saving: false })
+  mocks.api.mockImplementation(async (url: string) => url.endsWith('/models') ? model : { ...structuredClone(config), directory: '/images' })
+  const w = mount(AnnotationPanel)
+  await flushPromises()
+  const start = w.findAll('button').find(b => b.text() === '开始打标')!
+  await setSwitch(w, '启用自然语言 Captioner', true)
+  expect(start.attributes('disabled')).toBeDefined()
+  await setSwitch(w, '启用 Booru 标签', false)
+  expect(start.attributes('disabled')).toBeUndefined()
+  w.unmount()
+})
+
 it('starts direct tagging and shows write receipts without draft, export, selection or skip controls', async () => {
   mocks.api.mockImplementation((url: string, options: any) => {
     if (url.endsWith('/models')) return Promise.resolve(model)
@@ -96,7 +109,7 @@ it('starts direct tagging and shows write receipts without draft, export, select
 })
 
 it('automatically saves captioner configuration before starting, without saving again during progress polling', async () => {
-  const captionJob = { ...result, options: { booru: true, nl: true, caption_format: 'nl_caption' } }
+  const captionJob = { ...result, status: 'running', phase: 'vlm', total: 3, vlm_active: 2, options: { booru: true, nl: true, caption_format: 'nl_caption', vlm_concurrency: 3 } }
   mocks.api.mockImplementation((url: string, options: any) => {
     if (url.endsWith('/models')) return Promise.resolve(model)
     if (url.startsWith('/api/annotations/settings')) return Promise.resolve(options?.method === 'PUT' ? { ...options.body } : structuredClone(config))
@@ -112,6 +125,10 @@ it('automatically saves captioner configuration before starting, without saving 
   const saves = mocks.api.mock.calls.filter(([url, options]) => url.startsWith('/api/annotations/settings') && options?.method === 'PUT' && options.body.prompts)
   expect(saves).toHaveLength(1)
   expect(mocks.api).toHaveBeenCalledWith('/api/annotations/jobs', expect.objectContaining({ body: expect.objectContaining({ vlm_concurrency: 3 }) }))
+  expect(w.get('.ad-track-name .ad-chip').text()).toBe('并发 3')
+  expect(w.get('.ad-slots').text()).toContain('2/3 活跃')
+  expect(w.findAll('.ad-slot-pill')).toHaveLength(3)
+  expect(w.findAll('.ad-slot-pill.busy')).toHaveLength(2)
   expect(saves[0]![1].body).toMatchObject({ include_tags: false, prompts: [expect.objectContaining({ user: 'My plain prompt', user_with_tags: 'Tags: {tags}' })] })
   const saveIndex = mocks.api.mock.calls.findIndex(([url, options]) => url.startsWith('/api/annotations/settings') && options?.method === 'PUT')
   const startIndex = mocks.api.mock.calls.findIndex(([url, options]) => url === '/api/annotations/jobs' && options?.method === 'POST')

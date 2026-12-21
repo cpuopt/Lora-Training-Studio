@@ -194,6 +194,7 @@ describe('TrainingPanel redesigned controls', () => {
     expect(w.get('[data-tt-field="fp8_scaled"] input').element).toHaveProperty('checked', true)
     expect(w.get('[data-tt-field="convrot_int8"] input').element).toHaveProperty('checked', false)
     expect(w.find('[data-tt-field="convrot_int8_bwd"]').exists()).toBe(false)
+    expect(w.find('[data-tt-field="convrot_lora_fusion"]').exists()).toBe(false)
     expect(w.get('[data-tt-field="block_swap_h2d_only"] input').element).toHaveProperty('checked', true)
     expect(w.get('[data-tt-field="block_swap_ring_size"] input').element).toHaveProperty('value', '2')
     expect(w.get('[data-tt-field="use_pinned_memory_for_block_swap"] input').element).toHaveProperty('checked', false)
@@ -205,6 +206,10 @@ describe('TrainingPanel redesigned controls', () => {
     expect(store.config.training_arguments.fp8_base).toBe(false)
     expect(store.config.training_arguments.fp8_scaled).toBe(false)
     expect(w.find('[data-tt-field="convrot_int8_bwd"]').exists()).toBe(true)
+    expect(w.find('[data-field-help="convrot_lora_fusion"]').exists()).toBe(true)
+    await w.get('[data-tt-field="convrot_lora_fusion"] input').setValue(true)
+    expect(store.config.training_arguments.convrot_lora_fusion).toBe(true)
+    Krea2.validate(store.config)
     await w.get('[data-tt-field="convrot_int8_bwd"] select').setValue('int8')
     expect(store.config.training_arguments.convrot_int8_bwd).toBe('int8')
     Krea2.validate(store.config)
@@ -213,6 +218,7 @@ describe('TrainingPanel redesigned controls', () => {
     await w.get('[data-tt-field="fp8_scaled"] input').setValue(true)
     expect(store.config.training_arguments.convrot_int8).toBe(false)
     expect(store.config.training_arguments.convrot_int8_bwd).toBe('bf16')
+    expect(store.config.training_arguments.convrot_lora_fusion).toBe(false)
     Krea2.validate(store.config)
 
     // Expand compile options & toggle CUDA flags

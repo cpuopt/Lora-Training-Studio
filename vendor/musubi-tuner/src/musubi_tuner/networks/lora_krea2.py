@@ -1,5 +1,7 @@
 # LoRA module for Krea 2 (K2)
 
+import json
+import math
 from typing import Dict, List, Optional
 import torch
 import torch.nn as nn
@@ -34,6 +36,25 @@ import musubi_tuner.networks.lora as lora
 KREA2_TARGET_REPLACE_MODULES = None
 
 
+def _layer_specs(unet, payload):
+    plan = json.loads(payload)
+    if not isinstance(plan, dict) or not plan:
+        raise ValueError("Expected a non-empty Krea 2 layer map")
+    linear = {name for name, module in unet.named_modules() if module.__class__.__name__ == "Linear"}
+    specs = {}
+    for name, pair in plan.items():
+        if name not in linear or not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError(f"Invalid Krea 2 layer or missing [rank, alpha]: {name}")
+        rank, alpha = pair
+        if type(rank) is not int or not 1 <= rank <= 4096:
+            raise ValueError(f"Invalid rank for {name}")
+        if type(alpha) not in (int, float) or not math.isfinite(alpha) or alpha <= 0:
+            raise ValueError(f"Invalid alpha for {name}")
+        specs["lora_unet_" + name.replace(".", "_")] = (rank, alpha)
+    logger.info("Krea 2 LoRA selected %d/%d linear layers", len(specs), len(linear))
+    return specs
+
+
 def create_arch_network(
     multiplier: float,
     network_dim: Optional[int],
@@ -44,6 +65,11 @@ def create_arch_network(
     neuron_dropout: Optional[float] = None,
     **kwargs,
 ):
+    payload = kwargs.pop("krea2_layers", None)
+    if payload is not None:
+        if "include_patterns" in kwargs or "exclude_patterns" in kwargs:
+            raise ValueError("Krea 2 layer selection conflicts with regex filters")
+        kwargs["layer_specs"] = _layer_specs(unet, payload)
     return lora.create_network(
         KREA2_TARGET_REPLACE_MODULES,
         "lora_unet",

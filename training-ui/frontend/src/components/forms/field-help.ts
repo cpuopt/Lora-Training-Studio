@@ -57,6 +57,7 @@ const training: Record<string, Entry> = {
   moss_max_token_length: ['MOSS 最大文本长度', '文本编码阶段允许的最大 Token 数量。', '限制长 Caption 的截断位置及编码开销。', 'Token 不是字数；提高上限增加内存与计算，改动后应重新检查文本缓存。'],
   convrot_int8: ['DiT ConvRot INT8', '加载原始 BF16 底模时对主干 Linear 权重执行 ConvRot Hadamard 旋转与 INT8 量化。', '底模权重显存与 FP8 同样减半，前向走融合 Triton INT8 GEMM，速度通常优于需反量化的 FP8。', '需要匹配的 Triton（Windows 为 triton-windows，缺失时会回退为较慢的反量化 BF16）；在 Krea 2 中与 Dynamic Scaled FP8 互斥，与 Compile 同用时自动排除量化 Linear 层。'],
   convrot_int8_bwd: ['ConvRot INT8 反向精度', '控制 ConvRot INT8 在反向传播中计算激活梯度（grad_x）的精度路径。', 'bf16（默认）临时反量化计算，精度最高；int8 复用融合 INT8 GEMM，速度更快但梯度略有量化误差。', '仅在启用 ConvRot INT8 时生效；开启 Gradient Checkpointing 时反向主要消耗在前向重算，int8 提速幅度通常很小。'],
+  convrot_lora_fusion: ['ConvRot LoRA 融合（实验）', '在支持的量化层中，将 LoRA 的低秩更新与底模矩阵乘法合并，减少临时张量。', '底模使用 Hadamard 旋转后的输入，LoRA 保留原始输入。BF16 反向模式仅融合前向。', '默认关闭。仅限 Krea 2 普通 LoRA 和 ConvRot INT8 训练，不影响独立采样。'],
   convrot_int8_text_encoder: ['文本编码器 ConvRot INT8', '对冻结的 MOSS 文本编码器使用 ConvRot INT8。', '降低文本编码与缓存阶段的权重显存。', '依赖 Triton；不是训练文本编码器，也不改变最终保存 Adapter 的精度。'],
   block_swap_ring_size: ['Block Swap 环形缓冲大小', 'H2D-only Block Swap 在 GPU 上用于流式接收交换块的环形缓冲槽位数量。', '2（默认）为双缓冲，可让下一块预取与当前块计算重叠；1 进一步压低显存，但取消传输与计算重叠。', '仅在同时启用 Blocks to Swap 与 H2D-only Block Swap 时生效；较大不一定更快且增加显存占用。'],
   block_swap_h2d_only: ['仅主机到设备交换 (H2D-only)', '冻结底模（LoRA / LoKr）专用的单向 Block Swap 路径，CPU 保留只读主副本，仅执行 Host→Device 拷贝。', '彻底省去无意义的 Device→Host 回写，配合 FP8 / INT8 权重量化时更容易与计算重叠，显著提升训练吞吐。', '必须同时开启 Gradient Checkpointing；仅在 Blocks to Swap > 0 时实际生效。'],
@@ -70,6 +71,11 @@ const training: Record<string, Entry> = {
   compile_cache_size_limit: ['编译缓存变体上限', '允许编译器缓存的图变体数量限制。', '调节多种输入形状下的编译缓存容量。', '不是磁盘缓存大小；提高上限不能解决不支持的算子，并可能增加内存与编译成本。'],
   cuda_allow_tf32: ['允许 TF32', '允许相关 CUDA FP32 运算使用 TF32 路径。', '支持的 GPU 上可能加速部分矩阵运算，存在精度取舍。', '并非所有 BF16 运算都会受影响；不要求同时开启 Torch Compile。'],
   cuda_cudnn_benchmark: ['cuDNN 算法基准选择', '为适用的卷积形状搜索较快的 cuDNN 算法。', '固定形状重复计算可能受益，但首次搜索有开销。', 'Bucket 或尺寸频繁变化可能增加搜索成本；不保证确定性或加速。'],
+  vram_guard_enabled: ['启用 Windows VRAM Guard', '在 Windows WDDM 上为 Krea 2 训练进程设置 PyTorch CUDA 分配器上限。', '迫使 PyTorch 在逼近物理显存上限前主动回收闲置缓存段，避免 WDDM 静默换页至系统内存导致训练暴跌 2–3 倍。', '仅作用于 Krea 2 训练阶段，不影响缓存或独立采样；关闭后回退为无上限。'],
+  vram_guard_mode: ['显存保护策略', '控制 Windows VRAM Guard 计算分配上限的方式：自动、自定义或关闭。', '自动模式取“显存上限 (%)”与“启动时可用显存 − 最低预留”的较小值（不会强行抬高于可用显存）；自定义模式直接按显存上限百分比生效。', '若启动时其他程序占用了大量显存，自动模式可能使上限低于训练峰值并提示释放显存或增加 Block Swap。'],
+  vram_guard_max_percent: ['显存上限 (%)', '允许 PyTorch CUDA 缓存分配器在单卡总显存中预留的最大百分比（25–98%）。', '限制缓存无节制扩张；默认 92% 在 16 GiB 卡上约 14.7 GiB，可留出桌面与驱动余量。', '设得过低可能提前触发 OOM；设得过高在 Windows 上可能仍触发 WDDM 共享内存换页。'],
+  vram_guard_reserve_mb: ['最低预留 (MiB)', '自动模式下，在启动时刻可用显存基础上额外扣除的保护余量（默认 512 MiB）。', '吸收训练期间 Windows 桌面合成器（DWM）与其他进程的轻微显存波动，防止撞穿物理显存边界。', '仅自动模式参与计算上限，自定义模式仅用于越界风险提示。'],
+  cuda_alloc_max_split_size_mb: ['CUDA 分配拆分上限 (max_split_size_mb，实验)', '高级实验项：向训练进程的 PYTORCH_CUDA_ALLOC_CONF 追加 max_split_size_mb（0 表示关闭）。', '仅在确认存在大量不可复用分裂块（inactive_split_bytes 持续异常偏高）并反复 OOM 时用于缓解碎片。', '默认仅注入 garbage_collection_threshold:0.8 且仅作用于训练阶段；盲目开启可能降低大张量缓存复用率并损失性能。'],
 }
 
 const dataset: Record<string, Entry> = {

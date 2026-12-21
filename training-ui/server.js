@@ -205,9 +205,9 @@ function getGlobalConfig() {
 const { EnvironmentManager } = require('./lib/environment-manager');
 const { TensorBenchmark } = require('./lib/tensor-benchmark');
 const tensorBenchmark = new TensorBenchmark({ root: ROOT_DIR, getConfig: getGlobalConfig, nativePath: toNativePath,
-    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || environmentManager.installing() || annotationService.busy() });
+    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || environmentManager.installing() || annotationService.localBusy() });
 const environmentManager = new EnvironmentManager({ root: ROOT_DIR, getConfig: getGlobalConfig,
-    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || tbProcesses.size > 0 || tensorBenchmark.busy() || annotationService.busy() });
+    isBusy: () => runningJobs.size > 0 || !!persistentGenProcess || tbProcesses.size > 0 || tensorBenchmark.busy() || annotationService.localBusy() });
 environmentManager.mount(app);
 tensorBenchmark.mount(app);
 const { AnnotationService } = require('./lib/annotations');
@@ -225,7 +225,7 @@ app.use((req, res, next) => {
     const launch = req.method === 'POST' && /^\/api\/jobs\/[^/]+\/(train\/start|generate|tensorboard)$/.test(req.path);
     if (launch && environmentManager.installing()) return res.status(409).json({error:'Environment operation running; wait for it to finish'});
     if (launch && tensorBenchmark.busy()) return res.status(409).json({error:'请先停止性能测试，再启动训练或采样'});
-    if (launch && annotationService.busy()) return res.status(409).json({error:'请先停止标注或等待模型管理完成'});
+    if (launch && annotationService.localBusy()) return res.status(409).json({error:'请先停止标注或等待模型管理完成'});
     if (launch) updateTrainingLease(true);
     next();
 });
@@ -1378,6 +1378,14 @@ app.post('/api/jobs/:name/tensorboard/stop', async (req, res) => {
 });
 
 
+app.get('/api/jobs/:name/resume-options', async (req, res) => {
+    try {
+        res.json(await kreaBackend.resumeOptions(getJobPath(req.params.name)));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 app.get('/api/jobs/:name/checkpoints', (req, res) => {
     try {
         const jobPath = getJobPath(req.params.name);
@@ -1678,6 +1686,7 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
 });
 
 const kreaOutcomes = new Map();
+const perfMonitor = require('./lib/perf/monitor').install(app, JOBS_DIR, sanitizeName, wsClients);
 function startKreaPipeline(jobName, jobPath, prepared, type) {
     const logsDir = path.join(jobPath, 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
@@ -1685,16 +1694,21 @@ function startKreaPipeline(jobName, jobPath, prepared, type) {
     fs.mkdirSync(path.join(jobPath, 'samples'), { recursive: true });
     const logStream = fs.createWriteStream(path.join(logsDir, `krea2_${Date.now()}.log`));
     logStream.on('error', err => console.error('Krea 2 log:', err.message));
+    const monitoring = perfMonitor.start(jobName, type, prepared);
     const job = kreaBackend.pipeline(prepared, {
         onLog: text => {
+            if (monitoring && /CUDA out of memory|CUDA error: out of memory|torch\.OutOfMemoryError/i.test(text))
+                monitoring.add({type:'oom',tsMs:Date.now()});
             job.logBuffer.push(text); if (job.logBuffer.length > 5000) job.logBuffer.shift();
             logStream.write(text); broadcastLog(jobName, text);
         },
         onPhase: phase => {
+            if (!['completed','failed','stopped'].includes(phase)) monitoring?.add({type:'stage',phase,tsMs:Date.now()});
             broadcastLog(jobName, `[Krea 2 phase] ${phase}\n`);
             if (!['completed', 'failed', 'stopped'].includes(phase)) broadcastStatus(jobName, 'running');
         },
         onDone: (outcome, error) => {
+            perfMonitor.finish(monitoring, outcome);
             logStream.end();
             kreaOutcomes.set(jobName, outcome);
             if (type === 'training') void finishTrainingJob(jobName, job, outcome === 'failed' ? error?.message : null);
@@ -2303,7 +2317,7 @@ function getActiveGpus() {
 }
 
 require('./lib/hardware').startHardwareMonitor(wss, getActiveGpus,
-    () => require('./lib/memory-status').readMemoryStatuses(JOBS_DIR, runningJobs));
+    () => require('./lib/memory-status').readMemoryStatuses(JOBS_DIR, runningJobs), perfMonitor);
 
 // Prevent server crash on unhandled errors
 process.on('uncaughtException', (err) => {

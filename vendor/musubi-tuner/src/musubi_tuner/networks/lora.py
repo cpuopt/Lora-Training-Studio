@@ -163,12 +163,20 @@ class LoRAModule(torch.nn.Module):
         if not self.enabled:
             return self.org_forward(x)
 
-        org_forwarded = self.org_forward(x)
+        if self.training and self.split_dims is None and getattr(self, "convrot_lora_fusion", False) and x.is_cuda:
+            from musubi_tuner.modules.convrot_int8_utils import try_fused_lora
 
-        # module dropout
-        if self.module_dropout is not None and self.training:
-            if torch.rand(1) < self.module_dropout:
-                return org_forwarded
+            if self.module_dropout is not None and torch.rand(1) < self.module_dropout:
+                return self.org_forward(x)
+            fused = try_fused_lora(self, x)
+            if fused is not None:
+                return fused
+            org_forwarded = self.org_forward(x)
+        else:
+            org_forwarded = self.org_forward(x)
+            if self.module_dropout is not None and self.training:
+                if torch.rand(1) < self.module_dropout:
+                    return org_forwarded
 
         lora_input = self._lora_input(x)
         if self.split_dims is None:
@@ -422,6 +430,7 @@ def create_network(
     neuron_dropout: Optional[float] = None,
     module_class: Type[object] = None,
     module_kwargs: Optional[Dict[str, Any]] = None,
+    layer_specs: Optional[Dict[str, tuple[int, float]]] = None,
     **kwargs,
 ):
     """architecture independent network creation"""
@@ -482,6 +491,8 @@ def create_network(
         conv_alpha=conv_alpha,
         module_class=module_class,
         module_kwargs=module_kwargs,
+        modules_dim={key: spec[0] for key, spec in layer_specs.items()} if layer_specs is not None else None,
+        modules_alpha={key: spec[1] for key, spec in layer_specs.items()} if layer_specs is not None else None,
         exclude_patterns=exclude_patterns,
         include_patterns=include_patterns,
         verbose=verbose,
@@ -543,7 +554,7 @@ class LoRANetwork(torch.nn.Module):
         # self.loraplus_text_encoder_lr_ratio = None
 
         if modules_dim is not None:
-            logger.info("create LoRA network from weights")
+            logger.info("create LoRA network with per-module ranks for %d layers", len(modules_dim))
         else:
             logger.info(f"create LoRA network. base dim (rank): {lora_dim}, alpha: {alpha}")
             logger.info(

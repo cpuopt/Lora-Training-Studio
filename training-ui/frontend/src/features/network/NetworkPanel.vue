@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { api, jobUrl } from '@/services/api'
 import Field from '@/components/forms/ConfigField.vue'
 import FieldHelp from '@/components/forms/FieldHelp.vue'
 import { provideFieldHelp } from '@/components/forms/help-context'
@@ -8,6 +9,7 @@ import { AdapterMatrix, Krea2, LayerRank, Moss } from '@/domain/training'
 import { argumentValue, replaceArgument, section } from '../training/rules'
 import Arg from './NetworkArgument.vue'
 import LayerRankEditor from './LayerRankEditor.vue'
+import KreaLayerEditor from './KreaLayerEditor.vue'
 import { adapterDrafts, resumeDrafts } from './drafts'
 
 const store = useEditorStore()
@@ -17,6 +19,48 @@ const n = computed(() => section(store.config, 'network_arguments'))
 const t = computed(() => section(store.config, 'training_arguments'))
 const moss = computed(() => store.architecture === 'moss_image')
 const krea = computed(() => store.architecture === 'krea2')
+const resumeMode = computed({
+  get: () => n.value.resume_mode ?? 'full',
+  set: value => { n.value.resume_mode = value },
+})
+const weightsResume = computed(() => krea.value && resumeMode.value === 'weights')
+type ResumeOption = { name: string, file: string, epoch: number, steps: number, state: string | null }
+const choices = ref<ResumeOption[]>([])
+const refreshKey = ref(0)
+const loadingChoices = ref(false)
+const loadError = ref(false)
+const chosen = computed(() => choices.value.find(item => item.file === n.value.resume || (item.state && item.state === n.value.resume)))
+watch([krea, () => store.name, () => store.running, refreshKey], async ([enabled, name], _, cleanup) => {
+  choices.value = []
+  loadError.value = loadingChoices.value = false
+  if (!enabled || !name) return
+  const request = new AbortController()
+  cleanup(() => request.abort())
+  loadingChoices.value = true
+  try {
+    const list = await api<ResumeOption[]>(jobUrl(name, '/resume-options'), { signal: request.signal })
+    if (!Array.isArray(list)) throw Error('Invalid resume options')
+    if (!request.signal.aborted) choices.value = list
+  } catch {
+    if (!request.signal.aborted) loadError.value = true
+  } finally {
+    if (!request.signal.aborted) loadingChoices.value = false
+  }
+}, { immediate: true })
+function chooseResume(event: Event) {
+  const file = (event.target as HTMLSelectElement).value
+  const item = choices.value.find(row => row.file === file)
+  if (!item) {
+    if (!file) {
+      delete n.value.resume
+      resumeDrafts.delete(n.value)
+      resumeMode.value = 'full'
+    }
+    return
+  }
+  n.value.resume = item.state || item.file
+  resumeMode.value = item.state ? 'full' : 'weights'
+}
 const isolated = computed(() => moss.value || krea.value)
 const moduleName = computed(() => n.value.network_module || '')
 const lokr = computed(() => moduleName.value.endsWith('.lokr'))
@@ -57,6 +101,12 @@ const selectedModule = computed({
   get: () => moduleName.value,
   set: value => {
     n.value.network_module = value
+    if (krea.value && value !== Krea2.MODULE) {
+      if (t.value.convrot_lora_fusion) t.value.convrot_lora_fusion = false
+      delete n.value.layer_preset
+      delete n.value.layer_selection
+      delete n.value.layer_overrides
+    }
     if (isolated.value) {
       const incompatible = value.endsWith('.lokr') ? ['loraplus_lr_ratio'] : value === 'networks.loha' ? ['factor', 'full_matrix', 'loraplus_lr_ratio'] : ['factor', 'full_matrix']
       for (const key of incompatible) n.value.network_args = replaceArgument(n.value.network_args, key, undefined)
@@ -471,21 +521,73 @@ function setAlphaRatio(ratio: number) {
           <div class="nt-wr-section" :class="{ 'is-solo': trainingType !== 'lora' }">
             <div class="nt-wr-head">
               <h4>权重初始化与断点续训</h4>
-              <span class="nt-sec-meta">区分：仅权重 vs 完整状态</span>
+              <span class="nt-sec-meta">{{ krea ? '初始化从零计数，续训保留进度' : '区分：仅权重 vs 完整状态' }}</span>
             </div>
 
             <div v-if="trainingType === 'lora'" class="nt-wr-card is-weights">
               <span class="nt-wr-tag">仅权重初始化</span>
-              <Field :object="n" field="network_weights" label="Network Weights (Adapter checkpoint)" help="使用同类型 adapter 初始化；完整训练状态使用下方 Resume。" />
+              <Field :object="n" field="network_weights" label="Network Weights (Adapter checkpoint)" :help="krea ? '从零计数。需要保留轮数和步数时，请清空此项并使用下方续训设置。' : '使用同类型 adapter 初始化；完整训练状态使用下方 Resume。'" />
             </div>
 
             <div class="nt-wr-card is-resume">
               <div class="nt-wr-badges">
                 <span v-if="n.auto_resume_last_state" class="nt-badge is-lock">自动恢复已接管</span>
-                <span class="nt-wr-tag">完整断点续训</span>
+                <span class="nt-wr-tag">{{ krea ? '断点续训' : '完整断点续训' }}</span>
               </div>
-              <Field :object="n" field="auto_resume_last_state" label="Auto-resume from last saved state" type="boolean" :fallback="false" @change="autoResume" />
-              <Field :object="n" field="resume" label="Resume State Folder" :disabled="!!n.auto_resume_last_state" help="恢复 optimizer、scheduler 与训练步数；启用自动恢复时忽略手动目录。" />
+              <template v-if="krea">
+                <label class="grid gap-1 text-sm">续训模式
+                  <select v-model="resumeMode" :disabled="store.locked" class="rounded border bg-background p-2"
+                    @change="chosen?.state && !n.auto_resume_last_state && (n.resume = chosen.state)">
+                    <option value="full" :disabled="!n.auto_resume_last_state && !!chosen && !chosen.state">完整续训</option>
+                    <option value="weights">仅权重续训</option>
+                  </select>
+                </label>
+                <p class="text-sm text-muted-foreground">
+                  {{ weightsResume ? '加载模型权重，按当前配置重新初始化优化器和学习率调度器。' : '恢复模型权重、优化器、学习率调度器和随机状态。' }}
+                  两种模式都保留累计轮数和步数。已完成 15 轮时，目标填 40 将训练第 16～40 轮。
+                </p>
+              </template>
+              <Field :object="n" field="auto_resume_last_state" :label="krea ? '自动选择最近的续训来源' : 'Auto-resume from last saved state'" type="boolean" :fallback="false" :help="krea ? '自动选择最近的匹配权重或完整状态，忽略手动路径。' : undefined" @change="autoResume" />
+              <Field v-if="!krea" :object="n" field="resume" label="Resume State Folder" :disabled="!!n.auto_resume_last_state" help="恢复 optimizer、scheduler 与训练步数；启用自动恢复时忽略手动目录。" />
+              <template v-if="krea">
+                <div v-if="!n.auto_resume_last_state" class="grid min-w-0 gap-2 text-sm">
+                  <div class="flex items-center justify-between">
+                    <label for="krea-resume-source">续训起点</label>
+                    <button type="button" class="text-primary" :disabled="loadingChoices" @click="refreshKey++">刷新列表</button>
+                  </div>
+                  <select id="krea-resume-source" class="w-full min-w-0 rounded border bg-background p-2"
+                    :value="chosen?.file || n.resume || ''" :disabled="store.locked || loadingChoices" @change="chooseResume">
+                    <option value="">不续训</option>
+                    <option v-if="n.resume && !chosen" :value="n.resume">当前路径 · {{ n.resume }}</option>
+                    <option v-for="row in choices" :key="row.file" :value="row.file">
+                      第 {{ row.epoch }} 轮 · {{ row.steps }} 步 · {{ row.state ? '完整状态' : '仅权重' }} · {{ row.name }}
+                    </option>
+                  </select>
+                  <p v-if="loadingChoices">正在检查训练状态…</p>
+                  <p v-else-if="loadError" role="alert">无法读取续训列表，请刷新或手动指定路径。</p>
+                  <p v-else-if="chosen" class="text-muted-foreground">
+                    {{ chosen.state ? '检测到完整状态，也可以切换到仅权重续训。' : '未找到完整状态，仅可从模型权重续训。' }}
+                    当前进度为第 {{ chosen.epoch }} 轮、累计 {{ chosen.steps }} 步。
+                  </p>
+                  <p v-else-if="!choices.length" class="text-muted-foreground">当前任务没有可选的续训模型。</p>
+                  <details>
+                    <summary class="cursor-pointer text-muted-foreground">手动指定其他路径</summary>
+                    <Field :object="n" field="resume" :label="weightsResume ? '权重文件或状态目录' : '完整状态目录'" />
+                  </details>
+                </div>
+                <label class="grid gap-1 text-sm">续训分支名（可选）
+                  <input v-model.trim="n.resume_branch" :disabled="store.locked" maxlength="32"
+                    class="rounded border bg-background p-2" placeholder="例如 lr5e5，仅限字母、数字和下划线" />
+                </label>
+                <p class="break-all text-sm text-muted-foreground">
+                  <template v-if="n.resume_branch">
+                    输出前缀为 output/{{ t.output_name }}-resume-{{ n.resume_branch }}。
+                    {{ n.auto_resume_last_state ? '只自动恢复此分支。首次创建请关闭自动恢复并指定来源。' : '手动选择起点，保存时使用此分支名。' }}
+                  </template>
+                  <template v-else>留空沿用原输出名。回退到旧轮次请关闭自动恢复并手动选择来源。</template>
+                  若已存在更晚的编号，训练器会追加随机后缀以保留旧文件。
+                </p>
+              </template>
             </div>
           </div>
         </div>
@@ -493,6 +595,7 @@ function setAlphaRatio(ratio: number) {
 
       <!-- Row 2: LayerRankEditor Hairline Matrix -->
       <LayerRankEditor v-if="trainingType === 'lora' && layered" :network="n" :full="full" :disabled="store.locked" />
+      <KreaLayerEditor v-if="krea && moduleName === Krea2.MODULE" :key="store.name ?? ''" :network="n" :disabled="store.locked" />
 
       <!-- Row 3: Network Args & JSON Details -->
       <section v-if="trainingType === 'lora'" class="nt-args-sec" aria-label="附加参数">

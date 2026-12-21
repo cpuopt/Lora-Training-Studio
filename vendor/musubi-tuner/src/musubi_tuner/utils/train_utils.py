@@ -146,7 +146,7 @@ def save_and_remove_state_on_epoch_end(args: argparse.Namespace, accelerator: ac
     if last_n_epochs is not None:
         remove_epoch_no = epoch_no - args.save_every_n_epochs * last_n_epochs
         state_dir_old = os.path.join(args.output_dir, EPOCH_STATE_NAME.format(model_name, remove_epoch_no))
-        if os.path.exists(state_dir_old):
+        if os.path.exists(state_dir_old) and os.path.abspath(state_dir_old) != os.path.abspath(getattr(args, "resume", None) or "."):
             logger.info(f"removing old state: {state_dir_old}")
             shutil.rmtree(state_dir_old)
 
@@ -172,7 +172,7 @@ def save_and_remove_state_stepwise(args: argparse.Namespace, accelerator: accele
 
         if remove_step_no > 0:
             state_dir_old = os.path.join(args.output_dir, STEP_STATE_NAME.format(model_name, remove_step_no))
-            if os.path.exists(state_dir_old):
+            if os.path.exists(state_dir_old) and os.path.abspath(state_dir_old) != os.path.abspath(getattr(args, "resume", None) or "."):
                 logger.info(f"removing old state: {state_dir_old}")
                 shutil.rmtree(state_dir_old)
 

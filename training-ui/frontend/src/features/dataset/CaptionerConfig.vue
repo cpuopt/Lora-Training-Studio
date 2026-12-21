@@ -186,7 +186,7 @@ defineExpose({ save, flush: autosave.flush, summary, missingPlaceholders })
             <option v-for="level in efforts" :key="level" :value="level">{{ level }}</option>
           </select>
         </label>
-        <p v-if="provider && provider.kind !== 'openai'" class="cc-hint">CLI 每张图使用独立会话，最多同时处理 2 张。输出长度由模型控制。</p>
+        <p v-if="provider && provider.kind !== 'openai'" class="cc-hint">CLI 每张图使用独立会话，并发数按 VLM 队列设置。并发越高，占用的系统资源越多。输出长度由模型控制。</p>
       </template>
       <template v-else>
       <div class="cc-row-2">

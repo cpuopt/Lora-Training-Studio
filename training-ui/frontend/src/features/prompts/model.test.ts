@@ -10,6 +10,10 @@ describe('prompt compatibility',()=>{
   it('keeps RAW training prompts distinct from independent Turbo settings',()=>{
     const p=parsePromptLine('a bird --w 1024 --h 1024 --s 52 --d 1 --l 3.5')
     expect(serializePrompt(p,'krea2','')).toBe('a bird --w 1024 --h 1024 --s 52 --d 1 --l 3.5')
+    p.skip=true
+    const saved=serializePrompt(p,'krea2','')
+    expect(saved).toBe('# a bird --w 1024 --h 1024 --s 52 --d 1 --l 3.5')
+    expect(parsePromptLine(saved)).toEqual(p)
     expect(p.strength).toBe(1)
   })
   it('normalizes line breaks without introducing extra prompt lines',()=>{

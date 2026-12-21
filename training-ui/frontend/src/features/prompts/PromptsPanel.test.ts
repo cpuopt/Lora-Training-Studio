@@ -8,6 +8,41 @@ vi.mock('@/components/forms/ConfigField.vue',()=>({default:{props:['object','fie
 import PromptsPanel from './PromptsPanel.vue'
 import Field from '@/components/forms/ConfigField.vue'
 beforeEach(()=>{localStorage.clear();state.store=reactive({name:'krea-job',architecture:'krea2',config:{},negativePrompt:'',prompts:[{text:'bird',w:1024,h:1024,s:52,l:3.5,d:1}],gpus:[{index:0,name:'GPU'}],running:false,runtimeTick:0,refreshStatus:vi.fn().mockResolvedValue(undefined),save:vi.fn().mockResolvedValue(undefined)});state.api.mockReset().mockImplementation(async(url:string)=>url.endsWith('/checkpoints')?[]:{success:true})})
+it('skips and restores a Krea prompt and blocks generation when all are skipped',async()=>{
+  const wrapper=mount(PromptsPanel);await flushPromises()
+  const skip=wrapper.get('.pt-card-skip input')
+  await skip.setValue(true)
+  expect(wrapper.get('.pt-card').classes()).toContain('is-skipped')
+  expect(wrapper.text()).toMatch(/0\s*启用\s*·\s*1\s*已跳过/)
+  await wrapper.findAll('button').find(b=>b.text()==='保存并生成')!.trigger('click')
+  expect(wrapper.text()).toContain('请至少启用一条非空提示词')
+  expect(state.store.save).not.toHaveBeenCalled()
+  await skip.setValue(false)
+  expect(wrapper.text()).toContain('1 启用')
+  expect(wrapper.find('.pt-skip-pill').exists()).toBe(false)
+  wrapper.unmount()
+})
+it('selects Turbo for training previews independently of manual generation',async()=>{
+  state.store.config={training_arguments:{sample_every_n_epochs:1},krea2_arguments:{}}
+  const wrapper=mount(PromptsPanel);await flushPromises()
+  const base=wrapper.findAllComponents(Field).find(f=>f.props('field')==='preview_base')!
+  await base.get('input').setValue('turbo')
+  expect(state.store.config.krea2_arguments.preview_base).toBe('turbo')
+  expect(wrapper.text()).toContain('Turbo 采样步数')
+  await base.get('input').setValue('raw')
+  expect(wrapper.text()).not.toContain('Turbo 采样步数')
+  wrapper.unmount()
+})
+it('restores an independent precision override and sends it with generation',async()=>{
+  localStorage.setItem('krea2_generation_krea-job',JSON.stringify({precision:'int8',vaeDecode:'tiled'}))
+  const wrapper=mount(PromptsPanel);await flushPromises()
+  expect(wrapper.text()).toContain('底模精度')
+  expect(wrapper.text()).toContain('VAE 解码')
+  await wrapper.findAll('button').find(b=>b.text()==='保存并生成')!.trigger('click');await flushPromises()
+  expect(state.api.mock.calls.find(c=>c[0].endsWith('/generate'))![1].body.krea2_precision).toBe('int8')
+  expect(state.api.mock.calls.find(c=>c[0].endsWith('/generate'))![1].body.krea2_vae_decode).toBe('tiled')
+  wrapper.unmount()
+})
 it('restores legacy GPU strings and sends independent Turbo options after save',async()=>{
   localStorage.setItem('prompt_transient_krea-job',JSON.stringify({gen_gpu_ids:'0,1'}))
   localStorage.setItem('krea2_generation_krea-job',JSON.stringify({base:'turbo',steps:8,cfg:1}))

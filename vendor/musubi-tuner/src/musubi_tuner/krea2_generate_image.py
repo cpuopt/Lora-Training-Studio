@@ -42,6 +42,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 import torch
+from musubi_tuner.training.perf_recorder import perf
 from safetensors.torch import load_file
 
 from musubi_tuner.krea2 import krea2_utils
@@ -74,6 +75,7 @@ def encode(encoder, prompts, negative_prompts, cfg: bool, te_device: str):
     themselves. The returned embeddings are tiny and ``sample`` moves them to the compute device.
     """
     logger.info("Encoding prompts with Qwen3-VL")
+    perf.stage("text")
     encoder.to(te_device)
     embeds = encode_prompts(encoder, prompts, negative_prompts, cfg=cfg)
     encoder.to("cpu")
@@ -96,10 +98,12 @@ def build_pipeline(
     fp8_scaled: bool = False,
     blocks_to_swap: int = 0,
     swap_config=None,
+    convrot_int8: bool = False,
+    prequantized=None,
 ):
     """Build the autoencoder and MMDiT and load weights (the text encoder is loaded separately).
 
-    The DiT is loaded with optional scaled fp8 and/or block swap and stays resident on the
+    The DiT is loaded with optional scaled fp8 or ConvRot INT8 and stays resident on the
     device. Trained LoRA(s) are merged into the base weights inside the loader (works for fp8
     too). The VAE is kept on CPU here and moved to the device for decoding by ``sample`` (then
     back to CPU). When ``blocks_to_swap > 0`` a prebuilt ``swap_config`` (BlockSwapConfig)
@@ -111,8 +115,11 @@ def build_pipeline(
     ae = qwen_image_utils.load_vae(vae_path, input_channels=3, device="cpu", disable_mmap=True)
     ae = ae.to(dtype=dtype).eval().requires_grad_(False)
 
-    # LoRA is merged into the base weights at load time (the only correct route under fp8).
-    lora_sds = [load_file(p) for p in lora_weights] if lora_weights else None
+    if prequantized == "int8":
+        from musubi_tuner.modules.convrot_int8_utils import has_comfy_quant_tensors
+        if not has_comfy_quant_tensors([dit_path]):
+            raise ValueError("Expected a ComfyUI ConvRot INT8 checkpoint with .comfy_quant tensors")
+    lora_sds = [load_file(p) for p in lora_weights] if lora_weights and not prequantized else None
 
     # With block swap the DiT must load to CPU first; the offloader then places the resident
     # blocks on the device and keeps the swap blocks on CPU.
@@ -123,6 +130,8 @@ def build_pipeline(
         dtype=dtype,
         config=mmdit_config,
         fp8_scaled=fp8_scaled,
+        convrot_int8=convrot_int8 or prequantized == "int8",
+        prequantized_fp8=prequantized == "fp8",
         loading_device=loading_device,
         attn_mode=attn_mode,
         split_attn=split_attn,
@@ -144,6 +153,14 @@ def build_pipeline(
     else:
         mmdit.to(dev)
 
+    if prequantized and lora_weights:
+        from musubi_tuner.networks import lora_krea2, lokr
+        from musubi_tuner.utils.lora_utils import attach_lora_weights, detect_network_type
+        mmdit.runtime_adapters = []
+        for i, path in enumerate(lora_weights):
+            module = lokr if detect_network_type(load_file(path)) == "lokr" else lora_krea2
+            multipliers = lora_multipliers[i:i + 1] if lora_multipliers else None
+            mmdit.runtime_adapters.extend(attach_lora_weights(module, mmdit, [path], multipliers, None, None, dev))
     return mmdit, ae
 
 
@@ -171,6 +188,7 @@ def generate(args: argparse.Namespace, dit, ae, encoder, device: str, dtype: tor
     if args.blocks_to_swap > 0:
         dit.prepare_block_swap_before_forward()
 
+    krea2_utils.configure_vae_decode(ae, device, args.width, args.height, args.vae_decode, args.num_images)
     images = sample(
         dit,
         ae,
@@ -287,7 +305,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="split attention per sample (recommended for non-sdpa backends; required for xformers + GQA)",
     )
-    parser.add_argument(
+    parser.add_argument("--vae_decode", choices=["auto", "full", "tiled"], default="full",
+                        help="VAE decoding mode. Auto tiles large images on GPUs up to 16 GiB.")
+    quantization = parser.add_mutually_exclusive_group()
+    quantization.add_argument("--prequantized", choices=["int8", "fp8"], help="Load ConvRot INT8 or scaled FP8 weights directly")
+    quantization.add_argument(
+        "--convrot_int8",
+        action="store_true",
+        help="Quantize DiT block linear layers to ConvRot INT8 at load time after adapter merging.",
+    )
+    quantization.add_argument(
         "--fp8_scaled",
         action="store_true",
         help="use dynamic scaled fp8 for the DiT (per-block Linears quantized at load time). "
@@ -363,6 +390,7 @@ def save_images(images, save_path: str, base_seed: int):
     so a single timestamp + per-image seed keeps the names unique within and across prompts.
     """
     os.makedirs(save_path, exist_ok=True)
+    perf.stage("write")
     time_flag = get_time_flag()
     for i, image in enumerate(images):
         out = os.path.join(save_path, f"{time_flag}_{base_seed + i}.png")
@@ -371,6 +399,7 @@ def save_images(images, save_path: str, base_seed: int):
 
 
 def main():
+    perf.start(torch.cuda, "init")
     args = parse_args()
     dtype = torch.bfloat16
     device = args.device
@@ -385,6 +414,7 @@ def main():
         # Inference is forward-only (supports_backward=False); from_args picks up the
         # pinned-memory / h2d-only / ring-size knobs.
         swap_config = BlockSwapConfig.from_args(args, torch.device(device), supports_backward=False)
+    perf.stage("load_dit")
     dit, ae = build_pipeline(
         args.dit,
         args.vae,
@@ -395,6 +425,8 @@ def main():
         attn_mode=args.attn_mode,
         split_attn=args.split_attn,
         fp8_scaled=args.fp8_scaled,
+        convrot_int8=args.convrot_int8,
+        prequantized=args.prequantized,
         blocks_to_swap=args.blocks_to_swap,
         swap_config=swap_config,
     )

@@ -26,14 +26,14 @@ function fileIdentity(file) {
   const stat = fs.statSync(file);
   return { path: path.resolve(file), size: stat.size, modified: stat.mtimeMs };
 }
-function checkModels(rt, generation = false, base = 'turbo') {
+function checkModels(rt, generation = false, base = 'turbo', prequantized = false) {
   fileIdentity(rt.python);
   for (const key of ['vae', 'text_encoder', generation ? base === 'turbo' ? 'turbo' : 'dit' : 'dit']) {
     fileIdentity(rt.models[key]);
     if (!rt.models[key].toLowerCase().endsWith('.safetensors')) throw Error(`${key}: expected a single .safetensors file`);
     // ComfyUI pre-quantized FP8 files cannot be loaded as the original base checkpoint.
-    if ((key === 'dit' || key === 'turbo') && /fp8|int8/i.test(path.basename(rt.models[key]))) {
-      throw Error('Use original RAW/Turbo weights; choose dynamic scaled FP8 in the UI instead of a pre-quantized file');
+    if (!prequantized && (key === 'dit' || key === 'turbo') && /fp8|int8/i.test(path.basename(rt.models[key]))) {
+      throw Error(`Krea 2 ${key === 'turbo' ? 'Turbo' : 'RAW'} 需要原始 BF16 权重。当前文件 ${path.basename(rt.models[key])} 疑似已量化，请在模型设置中选择原始权重，再在任务中开启 ConvRot INT8 或 scaled FP8。`);
     }
   }
 }
@@ -49,6 +49,21 @@ function processEnv(gpuIds) {
   // The module must be installed in the isolated environment, not imported via project PYTHONPATH.
   delete env.PYTHONPATH;
   env.CUDA_VISIBLE_DEVICES = String(gpuIds || '0');
+  return env;
+}
+function trainingEnv(config) {
+  const k = config.krea2_arguments || {};
+  const env = {
+    K2_VRAM_GUARD_MODE: String(k.vram_guard_mode ?? 'auto'),
+    K2_VRAM_GUARD_MAX_PERCENT: String(k.vram_guard_max_percent ?? 92),
+    K2_VRAM_GUARD_RESERVE_MB: String(k.vram_guard_reserve_mb ?? 512),
+  };
+  if (!process.env.PYTORCH_CUDA_ALLOC_CONF && !process.env.PYTORCH_ALLOC_CONF) {
+    const parts = ['garbage_collection_threshold:0.8'];
+    const maxSplit = Number(k.cuda_alloc_max_split_size_mb || 0);
+    if (Number.isInteger(maxSplit) && maxSplit >= 32) parts.push(`max_split_size_mb:${maxSplit}`);
+    env.PYTORCH_CUDA_ALLOC_CONF = parts.join(',');
+  }
   return env;
 }
 function status(global, nativePath) {
@@ -88,12 +103,71 @@ function prepareDataset(dataset, jobPath, rt, nativePath = x => x) {
   fs.writeFileSync(output, TOML.stringify(result), 'utf8');
   return output;
 }
-function lastState(jobPath) {
+function lastWeights(jobPath, outputName, scoped = false) {
   const output = path.join(jobPath, 'output');
   if (!fs.existsSync(output)) return null;
-  return fs.readdirSync(output).filter(n => n.endsWith('-state') && fs.statSync(path.join(output, n)).isDirectory())
-    .map(n => ({ file: path.join(output, n), time: fs.statSync(path.join(output, n)).mtimeMs }))
+  const candidates = fs.readdirSync(output, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.startsWith(outputName) &&
+      (scoped ? /^-(?:step)?\d+\.safetensors$/ : /^(?:-resume-[A-Za-z0-9_]{1,32})?(?:-(?:step)?\d+)?\.safetensors$/).test(entry.name.slice(outputName.length)))
+    .map(entry => path.join(output, entry.name))
+    .map(file => ({ file, stat: fs.statSync(file) }))
+    .filter(item => item.stat.size > 0)
+    .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  const file = candidates[0]?.file;
+  if (!file) return null;
+  const state = file.slice(0, -'.safetensors'.length) + '-state';
+  return fs.statSync(path.join(state, 'model.safetensors'), { throwIfNoEntry: false })?.size ? state : file;
+}
+function completeState(dir) {
+  return ['model.safetensors', 'optimizer.bin', 'scheduler.bin', 'random_states_0.pkl'].every(name => {
+    const stat = fs.statSync(path.join(dir, name), { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size > 0;
+  });
+}
+
+async function resumeOptions(jobPath) {
+  const output = path.join(jobPath, 'output');
+  if (!fs.existsSync(output)) return [];
+  const options = [];
+  for (const entry of await fs.promises.readdir(output, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.safetensors')) continue;
+    const file = path.join(output, entry.name);
+    const state = file.slice(0, -'.safetensors'.length) + '-state';
+    let handle;
+    try {
+      // Read only the safetensors header. Renamed and final exports may lack a numeric suffix.
+      handle = await fs.promises.open(file, 'r');
+      const size = Buffer.alloc(8);
+      if ((await handle.read(size, 0, 8, 0)).bytesRead !== 8) continue;
+      const length = Number(size.readBigUInt64LE());
+      if (!length || length > 8 * 1024 * 1024) continue;
+      const header = Buffer.alloc(length);
+      if ((await handle.read(header, 0, length, 8)).bytesRead !== length) continue;
+      const meta = JSON.parse(header.toString('utf8'))?.__metadata__;
+      if (!/^\d+$/.test(meta?.ss_epoch) || !/^\d+$/.test(meta?.ss_steps)) continue;
+      options.push({ name: entry.name, file, epoch: Number(meta.ss_epoch), steps: Number(meta.ss_steps),
+        state: completeState(state) ? state : null });
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
+    } finally {
+      await handle?.close();
+    }
+  }
+  return options.sort((a,b) => b.epoch - a.epoch || b.steps - a.steps || a.name.localeCompare(b.name));
+}
+
+function lastState(jobPath, prefix) {
+  const output = path.join(jobPath, 'output');
+  if (!fs.existsSync(output)) return null;
+  const states = fs.readdirSync(output).filter(n => n.endsWith('-state') &&
+    (!prefix || (n.startsWith(prefix) && /^-(?:step)?\d+-state$/.test(n.slice(prefix.length)))) &&
+    fs.statSync(path.join(output, n)).isDirectory());
+  const valid = states.map(n => path.join(output, n)).filter(completeState);
+  // Copying a directory changes its timestamp. Rank by the actual training state instead.
+  const latest = valid.map(file => ({ file, time: fs.statSync(path.join(file, 'optimizer.bin')).mtimeMs }))
     .sort((a, b) => b.time - a.time)[0]?.file;
+  if (!latest && states.length) throw Error('未找到完整的 Krea 2 续训状态，请检查模型、优化器、调度器和随机状态文件。');
+  return latest;
 }
 function prepareTraining(config, dataset, jobPath, global, nativePath = x => x, options = {}) {
   K.validate(config); K.validateDataset(dataset, true);
@@ -108,25 +182,56 @@ function prepareTraining(config, dataset, jobPath, global, nativePath = x => x, 
     output_dir: path.join(jobPath, 'output'), logging_dir: tensorboardLogDir(jobPath), log_config: true,
     save_state: true, save_state_on_train_end: true, save_last_n_epochs_state: 1, save_last_n_steps_state: 1 };
   delete merged.auto_resume_last_state;
+  delete merged.resume_branch;
+  const layers = K.layerPlan(n);
+  delete merged.layer_preset;
+  delete merged.layer_selection;
+  delete merged.layer_overrides;
+  if (layers) merged.network_args = [...(n.network_args || []), 'krea2_layers=' + JSON.stringify(layers)];
   if (n.network_weights) {
     merged.network_weights = nativePath(n.network_weights);
     // LoKR splits and full/low-rank mode are encoded in tensor shapes.
     if (n.network_module === K.LOKR_MODULE) merged.dim_from_weights = true;
   }
-  if (n.resume) merged.resume = nativePath(n.resume);
-  else if (n.auto_resume_last_state) merged.resume = lastState(jobPath);
+  const weightsOnly = n.resume_mode === 'weights';
+  const branch = n.resume_branch ? t.output_name + '-resume-' + n.resume_branch : null;
+  if (n.auto_resume_last_state) merged.resume = weightsOnly
+    ? lastWeights(jobPath, branch || t.output_name, !!branch) : lastState(jobPath, branch);
+  else if (n.resume) merged.resume = nativePath(n.resume);
+  if (branch) {
+    if (!merged.resume) throw Error('未找到该分支的续训来源。首次创建分支请关闭自动恢复，手动指定已有权重或状态。');
+    merged.output_name = branch;
+  }
+  if (weightsOnly && !merged.resume) throw Error('仅权重续训需要指定已有检查点或启用自动恢复并找到匹配的权重。');
+  if (weightsOnly && merged.network_weights) throw Error('仅权重续训请使用续训来源，并清空上方的权重初始化路径。');
+  if (merged.resume && !weightsOnly && fs.statSync(merged.resume, { throwIfNoEntry: false })?.isFile())
+    throw Error('完整续训需要选择 -state 状态目录。');
   if (!merged.resume) delete merged.resume;
   if (merged.resume && !fs.existsSync(merged.resume)) throw Error(`Resume state not found: ${merged.resume}`);
+  if (merged.resume && !weightsOnly && !completeState(merged.resume))
+    throw Error('完整续训状态缺失或不完整，请刷新续训列表并重新选择模型。');
   if (merged.network_weights) fileIdentity(merged.network_weights);
   const promptFile = path.join(jobPath, 'sample_prompts.txt');
   if (t.sample_every_n_epochs || t.sample_every_n_steps) {
+    merged.sample_offload_dit = t.sample_offload_dit ?? true;
+    const turbo = k.preview_base === 'turbo';
+    if (turbo) {
+      const precision = t.convrot_int8 ? 'int8' : t.fp8_scaled ? 'fp8' : null;
+      const preset = precision && global.model_paths?.[`krea2_turbo_${precision}_path`]?.trim();
+      const file = preset ? nativePath(preset) : rt.models.turbo;
+      if (!file || !fs.existsSync(file)) throw Error('请在 Krea 2 模型路径中配置 Turbo 权重');
+      checkModels({ ...rt, models: { ...rt.models, turbo: file } }, true, 'turbo', !!preset);
+      if (path.resolve(file) === path.resolve(rt.models.dit)) throw Error('Turbo 采样底模不能与 RAW 训练底模相同');
+      merged.preview_turbo_dit = file;
+      if (preset) merged.preview_prequantized = precision;
+    }
     if (!fs.existsSync(promptFile) || !fs.readFileSync(promptFile, 'utf8').trim()) throw Error('Training sampling requires prompts');
-    const prompts = validatePrompts(fs.readFileSync(promptFile, 'utf8')).map(line => {
+    const prompts = validatePrompts(fs.readFileSync(promptFile, 'utf8'), !turbo).map(line => {
       const { prompt, values } = parsePrompt(line);
       // Musubi only enables CFG when negative_prompt is present, including "".
-      return { prompt, negative_prompt: values.n ?? '', width: Number(values.w ?? 1024),
-        height: Number(values.h ?? 1024), sample_steps: Number(values.s ?? 52),
-        cfg_scale: Number(values.l ?? 3.5), seed: Number(values.d ?? 0) };
+      return { prompt, ...(!turbo && { negative_prompt: values.n ?? '' }), width: Number(values.w ?? 1024),
+        height: Number(values.h ?? 1024), sample_steps: turbo ? k.turbo_preview_steps ?? 8 : Number(values.s ?? 52),
+        cfg_scale: turbo ? 1 : Number(values.l ?? 3.5), seed: Number(values.d ?? 0) };
     });
     const snapshot = path.join(jobPath, '_krea2_sample_prompts.json');
     fs.writeFileSync(snapshot, JSON.stringify(prompts, null, 2), 'utf8');
@@ -146,7 +251,7 @@ function prepareTraining(config, dataset, jobPath, global, nativePath = x => x, 
   ];
   fs.writeFileSync(path.join(jobPath, '_krea2_launch.json'), JSON.stringify({ revision: REVISION, python: rt.python,
     cwd: rt.cwd, gpu_ids: config.gpu_ids || '0', stages }, null, 2));
-  return { rt, stages, gpuIds: config.gpu_ids };
+  return { rt, stages, gpuIds: config.gpu_ids, perf: monitoring(config), trainingEnv: trainingEnv(config) };
 }
 function parsePrompt(line) {
   const parts = line.split(' --'), prompt = parts.shift().trim(), values = {};
@@ -181,7 +286,13 @@ function prepareGeneration(config, jobPath, global, request, nativePath = x => x
   K.validate(config);
   const rt = runtime(global, nativePath), base = request.krea2_base || 'turbo';
   if (!['raw', 'turbo'].includes(base)) throw Error('Generation base must be raw or turbo');
-  checkModels(rt, true, base);
+  const choice = request.krea2_precision ?? 'auto';
+  if (!['auto', 'int8', 'fp8', 'bf16'].includes(choice)) throw Error('Invalid Krea 2 precision');
+  const t = config.training_arguments;
+  const precision = choice === 'auto' ? (t.convrot_int8 ? 'int8' : t.fp8_scaled ? 'fp8' : 'bf16') : choice;
+  const preset = ['int8', 'fp8'].includes(choice) && global.model_paths?.[`krea2_${base}_${choice}_path`]?.trim();
+  if (preset) rt.models[base === 'raw' ? 'dit' : 'turbo'] = nativePath(preset);
+  checkModels(rt, true, base, !!preset);
   const ids = String(request.gen_gpu_ids || config.gpu_ids || '0');
   if (!/^\d+$/.test(ids)) throw Error('Krea 2 generation supports one GPU');
   const prompts = validatePrompts(fs.readFileSync(path.join(jobPath, 'sample_prompts.txt'), 'utf8'), false);
@@ -200,7 +311,12 @@ function prepareGeneration(config, jobPath, global, request, nativePath = x => x
     '--save_path', path.join(jobPath, 'samples'), '--attn_mode', config.training_arguments.flash_attn ? 'flash' :
       config.training_arguments.xformers ? 'xformers' : 'torch', '--blocks_to_swap', String(config.training_arguments.blocks_to_swap || 0)];
   if (base === 'turbo') args.push('--mu', '1.15');
-  if (config.training_arguments.fp8_scaled) args.push('--fp8_scaled');
+  const decode = request.krea2_vae_decode ?? 'auto';
+  if (!['auto', 'full', 'tiled'].includes(decode)) throw Error('Invalid Krea 2 VAE decode mode');
+  args.push('--vae_decode', decode);
+  if (preset) args.push('--prequantized', precision);
+  else if (precision === 'fp8') args.push('--fp8_scaled');
+  else if (precision === 'int8') args.push('--convrot_int8');
   if (config.training_arguments.split_attn) args.push('--split_attn');
   if (config.training_arguments.blocks_to_swap) {
     if (config.training_arguments.use_pinned_memory_for_block_swap) args.push('--use_pinned_memory_for_block_swap');
@@ -216,7 +332,13 @@ function prepareGeneration(config, jobPath, global, request, nativePath = x => x
     args.push('--lora_weight', file, '--lora_multiplier', String(multiplier));
   }
   const stages = [...(options.skipPreflight ? [] : [preflightStage(config)]), { phase: 'generating', args }];
-  return { rt, stages, gpuIds: ids };
+  return { rt, stages, gpuIds: ids, perf: monitoring(config) };
+}
+
+function monitoring(config) {
+  const k = config.krea2_arguments || {}, t = config.training_arguments || {};
+  return { mode: k.perf_mode || 'off', start: k.perf_start_step || 0, swap: t.blocks_to_swap,
+    pinned: !!t.use_pinned_memory_for_block_swap, backward: t.convrot_int8_bwd, preview: k.preview_base };
 }
 
 // A single owner spans all stages, including the gaps between child processes.
@@ -234,7 +356,12 @@ function pipeline(prepared, { onLog = () => {}, onPhase = () => {}, onDone = () 
         job.phase = stage.phase; onPhase(stage.phase); onLog(`\n[${prepared.label || 'Krea 2'}] ${stage.phase}\n`);
         await new Promise((resolve, reject) => {
           const proc = spawnProcess(prepared.rt.python, stage.args, { cwd: prepared.rt.cwd,
-            env: processEnv(prepared.gpuIds), windowsHide: true, shell: false,
+            env: {
+              ...processEnv(prepared.gpuIds),
+              ...(stage.phase === 'training' && prepared.trainingEnv),
+              ...(['training','generating'].includes(stage.phase) && prepared.perfEnv),
+            },
+            windowsHide: true, shell: false,
             detached: process.platform !== 'win32' });
           job.process = proc; job.pid = proc.pid;
           let timer, timedOut = false;
@@ -262,4 +389,4 @@ function pipeline(prepared, { onLog = () => {}, onPhase = () => {}, onDone = () 
   };
   return job;
 }
-module.exports = { REVISION, VENDOR, runtime, status, tensorboardLogDir, prepareDataset, prepareTraining, prepareGeneration, validatePrompts, pipeline };
+module.exports = { REVISION, VENDOR, runtime, status, tensorboardLogDir, prepareDataset, prepareTraining, prepareGeneration, validatePrompts, pipeline, resumeOptions };

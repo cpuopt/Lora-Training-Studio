@@ -15,6 +15,19 @@ beforeEach(() => {
   localStorage.clear()
   Object.assign(state, { name: 'example', config: {}, architecture: 'anima', running: false, loading: false, saving: false, logs:'', connected:true })
 })
+it('shows PCIe RX and TX per GPU with distinct zero and unavailable values', () => {
+  localStorage.setItem('hw_monitor_collapsed', 'false')
+  Object.assign(state.hardware, { gpus: [
+    { index: 0, pcieRxMBps: 16053, pcieTxMBps: 582 },
+    { index: 2, pcieRxMBps: 0, pcieTxMBps: null },
+  ] })
+  const wrapper = mount(ConsolePanel)
+  const cards = wrapper.findAll('.console-gpu')
+  expect(cards[0].get('.console-pcie').text()).toBe('PCIe 读取16.05 GB/sPCIe 写入582 MB/s')
+  expect(cards[1].get('.console-pcie').text()).toBe('PCIe 读取0 MB/sPCIe 写入—')
+  wrapper.unmount()
+  state.hardware.gpus = []
+})
 it('renders model placement, valid zero shared memory and stale snapshot status', () => {
   localStorage.setItem('hw_monitor_collapsed', 'false')
   const wrapper = mount(ConsolePanel)

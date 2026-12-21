@@ -14,6 +14,7 @@ const mossFlow = ref(5)
 const negExpanded = ref(false)
 
 const training = computed(() => section(store.config, 'training_arguments'))
+const kreaSettings = computed(() => section(store.config, 'krea2_arguments'))
 const samplingSteps = computed(() => training.value.max_train_steps > 0)
 const samplingEnabled = computed(() => !!(training.value.sample_every_n_epochs || training.value.sample_every_n_steps))
 const samplingUnsupported = computed(() => !isolated.value && parallelMode(training.value) === 'tp_sp' && (String(store.config.gpu_ids || '').trim() ? String(store.config.gpu_ids).split(',').filter(Boolean).length : store.gpus.length) > 1)
@@ -57,7 +58,8 @@ const defaults = () => ({
   gen_multi_gpu_mode: 'parallel_cfg',
 })
 const transient = reactive(defaults())
-const generation = reactive({ base: 'turbo', steps: 8, cfg: 1 })
+const generationDefaults = { base: 'turbo', precision: 'auto', vaeDecode: 'auto', steps: 8, cfg: 1 }
+const generation = reactive({ ...generationDefaults })
 
 let restored = false
 let controller: AbortController | null = null
@@ -95,7 +97,7 @@ watch(
     checkpoints.value = []
     message.value = ''
     Object.assign(transient, defaults())
-    Object.assign(generation, { base: 'turbo', steps: 8, cfg: 1 })
+    Object.assign(generation, generationDefaults)
     if (store.name) {
       try {
         const saved = JSON.parse(localStorage.getItem(`prompt_transient_${store.name}`) || 'null')
@@ -161,6 +163,7 @@ async function generate() {
   message.value = ''
   try {
     if (!store.prompts.some(p => p.text?.trim())) throw Error('请先添加非空提示词')
+    if (krea.value && !activePromptCount.value) throw Error('请至少启用一条非空提示词')
     persist()
     await store.save()
     if (store.name !== name) return
@@ -169,7 +172,9 @@ async function generate() {
       payload.network_weights = transient.selected_lora
       payload.network_mul = Number(transient.lora_mul)
     }
-    if (krea.value) Object.assign(payload, { krea2_base: generation.base, krea2_steps: Number(generation.steps), krea2_cfg: Number(generation.cfg) })
+    if (krea.value) Object.assign(payload, { krea2_base: generation.base, krea2_steps: Number(generation.steps), krea2_cfg: Number(generation.cfg),
+      ...(generation.precision === 'auto' ? {} : { krea2_precision: generation.precision }),
+      ...(generation.vaeDecode === 'auto' ? {} : { krea2_vae_decode: generation.vaeDecode }) })
     else if (moss.value) Object.assign(payload, { moss_flow_shift: mossFlow.value })
     else Object.assign(payload, {
       flow_shift: Number(store.config.anima_arguments?.discrete_flow_shift ?? 3),
@@ -208,8 +213,8 @@ async function unload() {
 }
 
 // ===== Derived Display Helpers (read-only, never mutate store.config) =====
-const activePromptCount = computed(() => store.prompts.filter(p => (isolated.value || !p.skip) && p.text?.trim()).length)
-const skippedPromptCount = computed(() => (isolated.value ? 0 : store.prompts.filter(p => p.skip).length))
+const activePromptCount = computed(() => store.prompts.filter(p => (moss.value || !p.skip) && p.text?.trim()).length)
+const skippedPromptCount = computed(() => (moss.value ? 0 : store.prompts.filter(p => p.skip).length))
 
 const cadence = computed(() => {
   const isSteps = samplingSteps.value
@@ -370,6 +375,22 @@ function cliPreview(p: any) {
           </div>
         </div>
 
+        <div v-if="krea && samplingEnabled && !samplingUnsupported" class="pt-train-controls">
+          <Field :object="kreaSettings" field="preview_base" label="训练采样底模" type="select"
+            :options="[{value:'raw',label:'RAW'},{value:'turbo',label:'Turbo'}]" fallback="raw" :disabled="samplingLocked" />
+          <Field v-if="kreaSettings.preview_base === 'turbo'" :object="kreaSettings"
+            field="turbo_preview_steps" label="Turbo 采样步数" type="number" :min="1" :max="1000" :step="1" :fallback="8" :disabled="samplingLocked" />
+        </div>
+        <p v-if="krea && samplingEnabled && kreaSettings.preview_base === 'turbo'" class="pt-arch-note">
+          先卸载 RAW，再加载 Turbo 和当前训练权重。整轮采样完成后恢复 RAW。Turbo 跟随训练精度，固定 CFG 1，忽略卡片步数、CFG 和负面提示词。
+        </p>
+        <label v-if="krea && samplingEnabled && !samplingUnsupported" class="pt-check-item" :class="{ 'is-disabled': samplingLocked }"
+          title="解码前将常驻显存的冻结底模权重移至 CPU，完成后恢复。会增加系统内存占用和传输时间。">
+          <input type="checkbox" :checked="training.sample_offload_dit ?? true" :disabled="samplingLocked"
+            @change="training.sample_offload_dit = ($event.target as HTMLInputElement).checked" />
+          <span>VAE 解码前临时卸载 DiT 到 CPU</span>
+        </label>
+
         <!-- Live Sampling Cadence Strip (Tufte micro-timeline) -->
         <div class="pt-cadence-box" :class="{ 'is-off': !cadence.active }">
           <div class="pt-cadence-head">
@@ -417,6 +438,12 @@ function cliPreview(p: any) {
           <template v-if="krea">
             <div class="pt-krea-fields">
               <Field :object="generation" field="base" label="采样底模" type="select" :options="['turbo', 'raw']" />
+              <Field :object="generation" field="precision" label="底模精度" type="select"
+                :options="[{value:'auto',label:'跟随训练'},{value:'int8',label:'INT8'},{value:'fp8',label:'FP8'},{value:'bf16',label:'BF16'}]"
+                help="跟随训练时使用原始底模及任务量化设置。手动选 INT8 或 FP8 时优先使用对应权重，路径留空则从 BF16 动态量化。" />
+              <Field :object="generation" field="vaeDecode" label="VAE 解码" type="select"
+                :options="[{value:'auto',label:'自动'},{value:'full',label:'整图'},{value:'tiled',label:'分块（省显存）'}]"
+                help="自动模式下，显存不超过 16 GiB 且输出达到 1024×1024 的像素量时使用 512 分块。分块可能轻微改变局部细节。" />
               <Field :object="generation" field="steps" label="独立采样步数" type="number" :min="1" :max="1000" />
               <Field :object="generation" field="cfg" label="独立采样 CFG" type="number" :min="1" :step="0.5" />
             </div>
@@ -438,7 +465,7 @@ function cliPreview(p: any) {
         </div>
 
         <p v-if="moss" class="pt-arch-note">独立出图使用当前任务 Base/SFT、卡片的宽高、步数、CFG、种子。种子 0 为固定种子；不保持模型常驻。</p>
-        <p v-if="krea" class="pt-arch-note">RAW / Turbo 参数仅用于独立采样；提示词卡片中的步数和 CFG 用于 RAW 训练预览。</p>
+        <p v-if="krea" class="pt-arch-note">此处底模和精度仅影响独立采样。选择 INT8 或 FP8 时优先读取对应权重，路径留空则从 BF16 动态量化。RAW 训练预览使用提示词卡片中的步数和 CFG。</p>
 
         <div v-if="store.gpus.length" class="pt-gpu-chips" role="group" aria-label="独立采样 GPU 选择">
           <button
@@ -538,7 +565,7 @@ function cliPreview(p: any) {
           <h2>训练采样提示词</h2>
           <span class="pt-list-counters">
             共 <strong>{{ store.prompts.length }}</strong> 条 · <strong>{{ activePromptCount }}</strong> 启用
-            <template v-if="!isolated && skippedPromptCount"> · {{ skippedPromptCount }} 已跳过</template>
+            <template v-if="skippedPromptCount"> · {{ skippedPromptCount }} 已跳过</template>
           </span>
         </div>
         <button type="button" class="pt-btn soft-primary" @click="store.prompts.push(newPrompt())">添加提示词</button>
@@ -547,7 +574,7 @@ function cliPreview(p: any) {
       <p v-if="!store.prompts.length" class="pt-empty-state">暂无提示词。</p>
 
       <div v-else class="pt-cards-stack">
-        <article v-for="(p, i) in store.prompts" :key="i" class="pt-card" :class="{ 'is-skipped': !isolated && p.skip }">
+        <article v-for="(p, i) in store.prompts" :key="i" class="pt-card" :class="{ 'is-skipped': !moss && p.skip }">
           <div class="pt-card-head">
             <div class="pt-card-ident">
               <span class="pt-card-idx">#{{ i + 1 }}</span>
@@ -565,11 +592,11 @@ function cliPreview(p: any) {
                 <span class="pt-aspect-dim">{{ p.w }}×{{ p.h }}</span>
                 <span class="pt-aspect-ratio-tag">{{ formatAspect(p.w, p.h).rText }}</span>
               </span>
-              <span v-if="!isolated && p.skip" class="pt-skip-pill">已跳过</span>
+              <span v-if="!moss && p.skip" class="pt-skip-pill">已跳过</span>
             </div>
 
             <div class="pt-card-controls">
-              <label v-if="!isolated" class="pt-check-item pt-card-skip">
+              <label v-if="!moss" class="pt-check-item pt-card-skip">
                 <input v-model="p.skip" type="checkbox" />
                 <span>跳过</span>
               </label>
