@@ -54,4 +54,35 @@ describe('sample image viewport', () => {
     expect(stage.dataset.pan).toBe('0,0')
     wrapper.unmount()
   })
+  it('closes when clicking the translucent backdrop outside the image', async () => {
+    const { wrapper, stage } = open()
+    await flushPromises()
+    const img = document.querySelector<HTMLImageElement>('.viewer-stage img')!
+    vi.spyOn(img, 'getBoundingClientRect').mockReturnValue({
+      left: 300, top: 100, right: 700, bottom: 600, width: 400, height: 500, x: 300, y: 100, toJSON: () => ({}),
+    } as DOMRect)
+    stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 50, clientY: 50, bubbles: true }))
+    stage.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 1, clientX: 50, clientY: 50, bubbles: true }))
+    await flushPromises()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+  it('copies image to clipboard via Ctrl+C shortcut', async () => {
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { write }, configurable: true })
+    class MockClipboardItem {
+      data: Record<string, Blob>
+      constructor(data: Record<string, Blob>) { this.data = data }
+    }
+    vi.stubGlobal('ClipboardItem', MockClipboardItem)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(['png'], { type: 'image/png' }) }))
+    const { wrapper } = open()
+    await flushPromises()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true }))
+    await flushPromises()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('.viewer-notice')?.textContent).toContain('已复制图片到剪贴板')
+    vi.unstubAllGlobals()
+    wrapper.unmount()
+  })
 })

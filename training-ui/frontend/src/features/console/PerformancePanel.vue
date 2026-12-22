@@ -37,6 +37,7 @@ const phases: Record<string, string> = {
   cache_text: '文本缓存',
   init: '加载模型',
   training: '训练初始化',
+  validation: '验证',
   generating: '采样初始化',
   data_wait: '等待数据',
   prepare: '准备输入',
@@ -69,7 +70,7 @@ const phases: Record<string, string> = {
   wait_fwd: '前向等待',
   wait_bwd: '反向等待',
   h2d: '权重传输',
-  submit_wait: '其中 · CPU 等待传输提交',
+  submit_wait: '其中 · CPU 等待块交换',
 }
 const phase = (s?: string) => (s ? phases[s] || s : '等待上报')
 
@@ -464,6 +465,8 @@ const stepStart = computed(() => {
 const timing = computed(() => (step.value ? rows.value.find(e => e.type === 'gpu' && e.measuredStep === step.value?.step) : undefined))
 const alerts = computed(() => rows.value.filter(e => ['alert', 'gap', 'oom'].includes(e.type)).reverse())
 const activeAlerts = computed(() => alerts.value.filter(a => a.on))
+const swapAdjustments = computed(() => rows.value.filter(e => e.type === 'block_swap_adjust'))
+const visibleSwapAdjustments = computed(() => swapAdjustments.value.filter(e => e.tsMs >= left.value && e.tsMs <= right.value))
 const stepRows = computed(() => visible.value.filter(e => e.type === 'step'))
 const stages = computed(() =>
   visible.value.filter(e => e.type === 'stage' && !['prepare', 'idle', 'optimizer', 'loss', 'backward', 'forward'].includes(e.phase)),
@@ -931,7 +934,7 @@ function exportUrl(format: string) {
       >
         <time class="font-mono text-muted-foreground shrink-0">{{ time(e.tsMs) }}</time>
         <Badge :variant="e.on ? 'destructive' : 'secondary'" class="font-mono shrink-0">
-          {{ e.code || e.type }} {{ e.on === false ? '恢复' : '' }}
+          {{ e.code || e.type }}{{ e.code !== 'SWAP' && e.on === false ? ' 恢复' : '' }}
         </Badge>
         <span class="font-medium shrink-0">{{ phase(e.phase) }}</span>
         <span class="text-muted-foreground truncate flex-1">{{ e.reason || '显存分配失败' }}</span>
@@ -1055,6 +1058,16 @@ function exportUrl(format: string) {
                 stroke="#f87171"
                 stroke-width="2"
               />
+              <line
+                v-for="m in swapAdjustments"
+                :key="'msw-' + m.cursor"
+                :x1="runFraction(m.tsMs) * 1000"
+                y1="0"
+                :x2="runFraction(m.tsMs) * 1000"
+                y2="32"
+                stroke="#f59e0b"
+                stroke-width="2"
+              />
             </svg>
             <div class="perf-mm-mask left-0" :style="{ width: overviewLeftPct + '%' }" />
             <div class="perf-mm-mask right-0" :style="{ width: Math.max(0, 100 - overviewRightPct) + '%' }" />
@@ -1144,6 +1157,16 @@ function exportUrl(format: string) {
               >
                 <title>{{ phase(s.phase) }}</title>
               </rect>
+              <path
+                v-for="m in visibleSwapAdjustments"
+                :key="'ssw-' + m.cursor"
+                :d="'M' + (1000 * fraction(m.tsMs)) + ' 0v16'"
+                stroke="#f59e0b"
+                stroke-width="2"
+                vector-effect="non-scaling-stroke"
+              >
+                <title>OOM 自动调整 Blocks to Swap：{{ m.fromBlocks }} → {{ m.toBlocks }}</title>
+              </path>
               <path :d="'M' + (10 * pct) + ' 0v16'" stroke="var(--destructive)" stroke-width="1.6" vector-effect="non-scaling-stroke" />
             </svg>
           </div>
@@ -1202,6 +1225,17 @@ function exportUrl(format: string) {
                 stroke-dasharray="3 3"
                 vector-effect="non-scaling-stroke"
               />
+              <path
+                v-for="m in visibleSwapAdjustments"
+                :key="'tsw-' + m.cursor"
+                :d="'M' + (1000 * fraction(m.tsMs)) + ' 0v42'"
+                stroke="#f59e0b"
+                stroke-width="1.8"
+                stroke-dasharray="4 2"
+                vector-effect="non-scaling-stroke"
+              >
+                <title>OOM 自动调整 Blocks to Swap：{{ m.fromBlocks }} → {{ m.toBlocks }}</title>
+              </path>
               <path :d="'M' + (10 * pct) + ' 0v42'" stroke="var(--destructive)" stroke-width="1.6" vector-effect="non-scaling-stroke" />
             </svg>
           </div>
@@ -1271,6 +1305,7 @@ function exportUrl(format: string) {
             <span><i class="perf-dot" style="background:#bd85e2" />解码</span>
             <span><i class="perf-dot" style="background:#dd954a" />其他</span>
             <span><i class="perf-dot" style="background:#f87171" />告警</span>
+            <span><i class="perf-dot" style="background:#f59e0b" />自动换块</span>
           </span>
           <span class="font-mono">{{ time(left) }} — {{ time(right) }}</span>
         </div>
@@ -1364,6 +1399,10 @@ function exportUrl(format: string) {
                       <b>{{ fmt(v, ' ms') }}</b>
                     </div>
                     <p v-if="!step?.hostMs" class="text-muted-foreground">暂无步骤主机耗时记录。</p>
+                    <details v-if="step?.hostBlocks?.length">
+                      <summary>CPU 逐块等待 ({{ step.hostBlocks.length }})</summary>
+                      <div v-for="(b, i) in step.hostBlocks" :key="i">{{ phase(b[0]) }} · Block {{ b[1] }} · {{ b[2] }} ms</div>
+                    </details>
                     <p class="mt-1 text-[11px] text-muted-foreground">
                       微步 {{ step?.micro ?? '—' }} · 文本 token {{ step?.textTokens ?? '—' }} · 完成间隔 {{ sec(step?.cadenceMs) }}
                     </p>

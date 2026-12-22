@@ -154,4 +154,50 @@ describe('Chinese parameter help', () => {
     expect(fullText).toContain('元数据')
     expect(fullText).toContain('不会拼接到训练标注')
   })
+  it('renders VRAM and performance impact guidance for memory/speed settings', async () => {
+    const checked: Array<[keyof typeof fieldHelpCatalog, string]> = [
+      ['training', 'gradient_checkpointing'],
+      ['training', 'activation_offload'],
+      ['training', 'blocks_to_swap'],
+      ['training', 'block_swap_h2d_only'],
+      ['training', 'block_swap_ring_size'],
+      ['training', 'convrot_int8'],
+      ['training', 'fp8_scaled'],
+      ['training', 'vram_guard_enabled'],
+      ['training', 'cuda_allow_tf32'],
+      ['dataset', 'resolution'],
+      ['dataset', 'batch_size'],
+      ['network', 'network_dim'],
+    ]
+    for (const [scope, key] of checked) {
+      const help = getFieldHelp(scope, key, 'krea2')!
+      expect(help.impact, `${scope}.${key}`).toBeDefined()
+      expect(help.impact!.vram).toMatch(/[\u4e00-\u9fff]/)
+      expect(help.impact!.speed).toMatch(/[\u4e00-\u9fff]/)
+    }
+    expect(getFieldHelp('training', 'blocks_to_swap', 'krea2')!.impact!.vram).toContain('0.40 GiB')
+    expect(getFieldHelp('training', 'activation_offload', 'krea2')!.impact!.speed).toContain('Blocks to Swap')
+
+    fixture('krea2')
+    const w = render(TrainingPanel)
+    const trigger = w.get('[data-field-help="blocks_to_swap"]')
+    await trigger.trigger('click'); await flushPromises()
+    expect(tooltipContent().textContent).toContain('显存影响：')
+    expect(tooltipContent().textContent).toContain('性能影响：')
+    expect(tooltipContent().textContent).toContain('0.40 GiB')
+  })
+  it('labels sigmoid as sigmoid(logit_normal) and documents each timestep sampling option', () => {
+    fixture('krea2')
+    const w = render(TrainingPanel)
+    const options = w.get('[data-tt-field="timestep_sample_method"]').findAll('option').map(o => ({ value: o.attributes('value'), text: o.text() }))
+    expect(options).toContainEqual({ value: 'sigmoid', text: 'sigmoid(logit_normal)' })
+    const kreaHelp = getFieldHelp('training', 'timestep_sampling', 'krea2')!
+    for (const key of ['krea2_shift', 'shift', 'sigmoid(logit_normal)', 'uniform', 'sigma']) {
+      expect(kreaHelp.notes.join('\n')).toContain(key)
+    }
+    const mossHelp = getFieldHelp('training', 'timestep_sampling', 'moss_image')!
+    for (const key of ['shift', 'flux_shift', 'sigmoid(logit_normal)', 'uniform', 'sigma']) {
+      expect(mossHelp.notes.join('\n')).toContain(key)
+    }
+  })
 })

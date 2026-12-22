@@ -100,7 +100,10 @@ class Run {
         try{
           const e=JSON.parse(line);
           if(!Number.isSafeInteger(e.pid)||e.pid<=0||e.pid!== (this.pid??e.pid)||!Number.isFinite(e.tsMs)||
-             !['stage','shape','step','allocator','gpu','progress'].includes(e.type)||line.length>65536) throw Error();
+             !['stage','shape','step','allocator','gpu','progress','block_swap_adjust'].includes(e.type)||line.length>65536) throw Error();
+          if(e.type==='block_swap_adjust' && Number.isInteger(e.toBlocks) && this.meta.settings) {
+            this.meta.settings = { ...this.meta.settings, swap: e.toBlocks };
+          }
           if(!this.pid){
             this.pid=e.pid;
             this.helper=windowsCounters(e.pid,p=>{this.process=p;});

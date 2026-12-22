@@ -7,13 +7,17 @@ import { filterLogLines, keyLogEvents, logLines, type LogLine } from './log-view
 
 const store = useEditorStore()
 const view = ref<'log'|'perf'|'events'>('log')
-const krea = computed(() => store.architecture === 'krea2')
-const perfSettings = computed(() => store.config?.krea2_arguments)
+const supportsPerf = computed(() => ['anima','moss_image','krea2'].includes(store.architecture))
+const perfKey = computed(() => store.architecture === 'krea2' ? 'krea2_arguments' : 'performance_arguments')
+const perfSettings = computed(() => store.config?.[perfKey.value])
 const perfMode = computed({
   get: () => perfSettings.value?.perf_mode ?? 'off',
-  set: value => { if(perfSettings.value) perfSettings.value.perf_mode=value }
+  set: value => {
+    const settings = store.config[perfKey.value] ??= {}
+    settings.perf_mode = value
+  }
 })
-const perfLocked = computed(() => store.running || store.loading || store.saving || !perfSettings.value)
+const perfLocked = computed(() => store.running || store.loading || store.saving || !store.name)
 const delta = computed(() => store.perfDelta?.job === store.name && store.running && store.perfDelta?.meta.status === 'running' ? store.perfDelta : null)
 const pidSample = computed(() => delta.value?.events.findLast((e:any)=>e.type==='resource')?.process)
 watch(()=>store.name,()=>{ view.value='log' })
@@ -145,17 +149,17 @@ onUnmounted(() => {
       <p class="console-connection" :class="{stale:!store.connected}">{{store.connected ? '实时连接' : '连接断开，正在重试；显示最后快照'}}</p>
       <div v-if="store.hardware" class="console-system console-card"><div><span>CPU</span><b>{{number(store.hardware.cpu)}}% <small v-if="store.hardware.cpuTemp != null"> / {{number(store.hardware.cpuTemp)}} °C</small></b></div><div><span>RAM</span><b v-if="store.hardware.ram">{{bytes(store.hardware.ram.used)}} / {{bytes(store.hardware.ram.total)}}</b><b v-else>—</b></div></div>
       <p v-else class="console-empty">等待硬件数据…</p>
-      <div v-if="krea && perfSettings" class="console-card perf-settings">
+      <div v-if="supportsPerf && store.name" class="console-card perf-settings">
         <label>性能记录
           <select v-model="perfMode" :disabled="perfLocked" aria-label="性能记录">
             <option value="off">关闭（默认）</option>
             <option value="light">轻量</option><option value="detail">详细</option>
           </select>
         </label>
-        <label v-if="perfSettings.perf_mode==='detail'">起始累计步
+        <label v-if="perfSettings?.perf_mode==='detail'">起始累计步
           <input type="number" min="0" step="1" max="1000000000" placeholder="0" :value="perfSettings.perf_start_step??0" @input="perfSettings.perf_start_step=Number(($event.target as HTMLInputElement).value)" :disabled="perfLocked">
         </label>
-        <small>保存后下次启动生效。详细模式从起始累计步起全程记录每步 GPU 与逐块明细。</small>
+        <small>保存后下次启动生效。详细模式从指定步起逐步采集 GPU 耗时。逐块明细取决于交换方式，多卡训练记录主进程。</small>
       </div>
       <div class="console-gpu-grid">
         <section v-for="g in store.hardware?.gpus || []" :key="g.index" class="console-card console-gpu">
@@ -188,15 +192,15 @@ onUnmounted(() => {
       <section class="console-card console-events"><header><h2>最近关键节点</h2><small>来自当前日志</small></header><div class="console-event-list"><button v-for="line in events" :key="line.id" :class="line.level.toLowerCase()" :title="line.text" @click="jump(line); mobileResources = false"><time>{{line.time || '日志'}}</time><span>{{eventLabel(line)}}</span></button><p v-if="!events.length" class="console-empty">等待关键节点…</p></div></section>
     </aside>
     <div class="console-main">
-      <nav v-if="krea" class="perf-nav">
+      <nav v-if="supportsPerf" class="perf-nav">
         <button v-if="collapsed && view!=='log'" class="btn" @click="collapsed=false">展开资源</button>
         <button :aria-pressed="view==='log'" @click="view='log'">训练日志</button>
         <button :aria-pressed="view==='perf'" @click="view='perf'">性能分析</button>
         <button :aria-pressed="view==='events'" @click="view='events'">事件 {{delta?.meta.alerts?.length || ''}}</button>
         <small v-if="delta">{{delta.meta.kind==='training'?'已完成 '+(delta.meta.last??'—')+' 步':'独立采样'}} · {{delta.meta.phase}} · P50 {{delta.meta.p50 ? (delta.meta.p50/1000).toFixed(2)+'s':'—'}}</small>
       </nav>
-      <PerformancePanel v-if="krea && view!=='log' && store.name" :key="store.name" :job="store.name" :events-only="view==='events'" @inspect="view='perf'"/>
-    <section v-show="!krea || view==='log'" class="console-log-panel" :class="{wrap}">
+      <PerformancePanel v-if="supportsPerf && view!=='log' && store.name" :key="store.name" :job="store.name" :events-only="view==='events'" @inspect="view='perf'"/>
+    <section v-show="!supportsPerf || view==='log'" class="console-log-panel" :class="{wrap}">
       <header class="console-log-toolbar"><h2>训练控制台</h2><button v-if="collapsed" class="btn console-expand" @click="collapsed = false">展开硬件监控</button><input v-model="query" type="search" aria-label="搜索日志" placeholder="搜索日志…"/><button class="btn" @click="clear">清空显示</button><button class="btn" @click="copy">复制日志</button><button class="btn" @click="download">导出</button></header>
       <div class="console-log-options"><div class="console-levels" aria-label="日志级别"><button v-for="item in [{value:'ALL',label:'全部'},{value:'WARN',label:'警告'},{value:'ERROR',label:'错误'}]" :key="item.value" :class="{active:level === item.value}" :aria-pressed="level === item.value" @click="level = item.value">{{item.label}}</button></div><label><input v-model="follow" type="checkbox" @change="followChanged"/>自动跟随</label><label><input v-model="wrap" type="checkbox"/>换行</label><span class="console-log-count">{{rendered.length}} / {{matched.length}} 行</span></div>
       <div ref="output" class="console-log-output" aria-label="日志输出" tabindex="0" @scroll="scroll"><div v-for="line in rendered" :key="line.id" class="console-log-line" :class="[line.level.toLowerCase(),{highlighted:highlighted === line.id}]" :data-log-line="line.id" tabindex="-1">{{line.text || '\u00a0'}}</div><p v-if="!rendered.length" class="console-empty">{{store.logs ? '没有匹配的日志。' : '等待训练或采样输出…'}}</p></div>

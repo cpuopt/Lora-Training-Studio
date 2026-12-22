@@ -21,14 +21,14 @@ cd Lora-Training-Studio
 
 ```powershell
 .\setup_env.bat
-.\training-ui\start_training_ui_anima.bat
+.\start_ui.bat
 ```
 
 **Linux**
 
 ```bash
 bash setup_env.sh
-bash training-ui/start_linux.sh
+bash start_ui.sh
 ```
 
 1. 打开启动器打印的地址。训练端首选端口为 `3000`，首页会进入 `/ui/`。首次访问时设置本次服务进程的密码，重启服务后需重新设置。
@@ -76,7 +76,7 @@ Express 根据任务架构选择解释器和启动脚本，训练日志、队列
 | `krea2` | 运行仓内固定版本的 Musubi Tuner | Accelerate 1.15、Diffusers 0.40；有 cu124、cu128、cu130、cu132 锁文件 |
 | `moss` | 运行仓内固定版本的 sd-scripts | PyTorch 2.7.1、Transformers 5.17、Diffusers 0.40，cu128 |
 
-托管安装会在 `.runtime/environments/<环境>/<代次>/` 新建环境，复用 uv 下载缓存。检测通过后，管理器把解释器所在环境的路径写入 `training-ui/global_config.toml`。回退时可从 `.runtime/environment-state.json` 找回上一代路径，切回后重新检测。命令行也可用 `setup_anima_lumina`、`setup_krea2`、`setup_moss` 的 `.bat` 或 `.sh` 入口。[依赖锁文件](requirements/) · [安装、诊断与回退](docs/environment-management.md)
+托管安装会在 `.runtime/environments/<环境>/<代次>/` 新建环境，复用 uv 下载缓存。检测通过后，管理器把解释器所在环境的路径写入 `training-ui/global_config.toml`。回退时可从 `.runtime/environment-state.json` 找回上一代路径，切回后重新检测。命令行也可用 `scripts/setup/` 下的 `setup_anima_lumina`、`setup_krea2`、`setup_moss`（`.bat` 或 `.sh`）入口。[依赖锁文件](requirements/) · [安装、诊断与回退](docs/environment-management.md)
 
 ### 各底模如何训练 LoRA
 

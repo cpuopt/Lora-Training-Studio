@@ -8,6 +8,21 @@ const store=reactive({
 vi.mock('@/stores/editor',()=>({useEditorStore:()=>store}))
 import ConsolePanel from './ConsolePanel.vue'
 
+it.each(['anima','moss_image'])('lazily persists %s monitoring without Krea options', async architecture => {
+  store.architecture = architecture
+  store.running = false
+  store.config = {} as typeof store.config
+  const wrapper = mount(ConsolePanel)
+  expect(store.config).toEqual({})
+  await wrapper.get('select[aria-label="性能记录"]').setValue('detail')
+  await wrapper.get('.perf-settings input').setValue('12')
+  expect(store.config).toEqual({performance_arguments:{perf_mode:'detail',perf_start_step:12}})
+  expect(wrapper.find('.perf-nav').exists()).toBe(true)
+  wrapper.unmount()
+  store.architecture = 'krea2'
+  store.config = { krea2_arguments:{} }
+})
+
 it('leaves legacy tasks untouched, stores the requested detail window and locks during training',async()=>{
   const wrapper=mount(ConsolePanel)
   const select=wrapper.get('select[aria-label="性能记录"]')

@@ -506,10 +506,26 @@ class ModelOffloader(Offloader):
 
         self.forward_only = forward_only
 
-    def __del__(self):
-        if self.supports_backward:
-            for handle in self.remove_handles:
+    def teardown(self):
+        """Wait for pending swaps, detach hooks, and release staging buffers for dynamic reconfiguration."""
+        for block_idx in list(self.futures.keys()):
+            self._wait_blocks_move(block_idx)
+        if getattr(self, "supports_backward", False):
+            for handle in getattr(self, "remove_handles", []):
                 handle.remove()
+            self.remove_handles = []
+        if getattr(self, "thread_pool", None) is not None:
+            self.thread_pool.shutdown(wait=True)
+            self.thread_pool = None
+        self.staging_buffer_a = None
+        self.staging_buffer_b = None
+        self.pinned_buffer = None
+
+    def __del__(self):
+        if getattr(self, "supports_backward", False):
+            for handle in getattr(self, "remove_handles", []):
+                handle.remove()
+            self.remove_handles = []
 
     def create_backward_hook(self, blocks: list[nn.Module], block_index: int) -> Optional[callable]:
         # -1 for 0-based index
@@ -989,10 +1005,33 @@ class LoRAStreamOffloader:
         self.copier.sync()
         self.forward_only = forward_only
 
+    def teardown(self):
+        """Sync transfers, detach hooks, rebind streamed blocks to CPU masters, and release GPU ring buffers."""
+        if getattr(self, "copier", None) is not None:
+            if hasattr(self.copier, "close"):
+                self.copier.close()
+            else:
+                self.copier.sync()
+                self.copier.reset()
+        if getattr(self, "supports_backward", False):
+            for handle in getattr(self, "remove_handles", []):
+                handle.remove()
+            self.remove_handles = []
+        for i in getattr(self, "stream_idx", []):
+            if i in self.cpu_master:
+                self._bind(i, self.cpu_master[i])
+        self.ring_param = None
+        self.ring_flat = None
+        self.in_slot = []
+        self.free_event = []
+        if getattr(self, "copier", None) is not None and hasattr(self.copier, "release_staging"):
+            self.copier.release_staging()
+
     def __del__(self):
         if getattr(self, "supports_backward", False):
             for handle in getattr(self, "remove_handles", []):
                 handle.remove()
+            self.remove_handles = []
 
     def prepare_block_devices_before_forward(self, blocks: list[nn.Module]):
         if self.S == 0:

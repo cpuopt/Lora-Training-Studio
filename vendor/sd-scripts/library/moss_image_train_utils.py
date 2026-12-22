@@ -10,6 +10,7 @@ from typing import Optional
 
 import numpy as np
 import torch
+from library.training_perf import perf
 from accelerate import Accelerator, PartialState
 from PIL import Image
 from tqdm import tqdm
@@ -276,6 +277,7 @@ def generate_latents(
 
     sigmas = get_sampling_sigmas(steps, flow_shift).to(device)
     num_steps = len(sigmas) - 1
+    perf.stage("denoise", total=num_steps)
 
     with torch.no_grad(), tqdm(total=num_steps, desc="Denoising steps", disable=not show_progress) as pbar:
         for i in range(num_steps):
@@ -286,6 +288,7 @@ def generate_latents(
                 uncond = dit(x, timestep, negative, negative_mask, skip_layers=uncond_skip_layers).float()
                 prediction = uncond + guidance_scale * (prediction - uncond)
             latents = euler_step(latents, prediction, sigmas, i)
+            perf.progress(i + 1)
             pbar.update()
 
     return latents
@@ -338,6 +341,7 @@ def sample_images(
 
     distributed_state = PartialState()  # for multi gpu distributed inference. this is a singleton, so it's safe to use it here
 
+    perf.stage("preview")
     prompts = sampling.load_prompts(args.sample_prompts)
     save_dir = os.path.join(args.output_dir, "sample")
     os.makedirs(save_dir, exist_ok=True)
@@ -482,6 +486,7 @@ def _sample_image_inference(
     org_vae_device = vae.device
     vae.to(accelerator.device)
     with torch.autocast(device_type=accelerator.device.type, enabled=False):
+        perf.stage("vae")
         pixels = vae.decode_from_dit(latents.to(accelerator.device, dtype=vae.dtype))
     vae.to(org_vae_device)
     clean_memory_on_device(accelerator.device)
@@ -494,7 +499,9 @@ def _sample_image_inference(
     seed_suffix = "" if seed is None else f"_{seed}"
     i = prompt_dict.get("enum", 0)
     img_filename = f"{'' if args.output_name is None else args.output_name + '_'}{i:02d}_{num_suffix}_{ts_str}{seed_suffix}.png"
+    perf.stage("write")
     image.save(os.path.join(save_dir, img_filename))
+    perf.stage("idle")
 
     # Log to wandb if enabled
     if "wandb" in [tracker.name for tracker in accelerator.trackers]:

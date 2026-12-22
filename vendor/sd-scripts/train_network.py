@@ -15,6 +15,7 @@ import numpy as np
 from tqdm import tqdm
 
 import torch
+from library.training_perf import perf
 import torch.nn as nn
 from torch.types import Number
 from library.device_utils import init_ipex, clean_memory_on_device
@@ -875,6 +876,7 @@ class NetworkTrainer:
         epoch_no: int,
         force_sync_upload: bool = False,
     ):
+        perf.stage("save")
         os.makedirs(args.output_dir, exist_ok=True)
         ckpt_file = os.path.join(args.output_dir, ckpt_name)
 
@@ -898,6 +900,7 @@ class NetworkTrainer:
             os.remove(old_ckpt_file)
 
     def train(self, args):
+        perf.start(torch.cuda, scale=16)
         session_id = random.randint(0, 2**32)
         training_started_at = time.time()
         args_util.verify_training_args(args)
@@ -1022,6 +1025,7 @@ class NetworkTrainer:
             vae.requires_grad_(False)
             vae.eval()
 
+            perf.stage("cache_latents")
             train_dataset_group.new_cache_latents(vae, accelerator)
             if val_dataset_group is not None:
                 val_dataset_group.new_cache_latents(vae, accelerator)
@@ -1039,7 +1043,10 @@ class NetworkTrainer:
         text_encoder_outputs_caching_strategy = self.get_text_encoder_outputs_caching_strategy(args)
         if text_encoder_outputs_caching_strategy is not None:
             strategy_base.TextEncoderOutputsCachingStrategy.set_strategy(text_encoder_outputs_caching_strategy)
+        if args.cache_text_encoder_outputs:
+            perf.stage("cache_text")
         self.cache_text_encoder_outputs_if_needed(args, accelerator, unet, vae, text_encoders, train_dataset_group, weight_dtype)
+        perf.stage("training")
         if val_dataset_group is not None:
             self.cache_text_encoder_outputs_if_needed(args, accelerator, unet, vae, text_encoders, val_dataset_group, weight_dtype)
 
@@ -1447,6 +1454,7 @@ class NetworkTrainer:
                 initial_step = steps_from_state
                 steps_from_state = None
 
+        perf.offset = initial_step
         if initial_step > 0:
             assert (
                 args.max_train_steps > initial_step
@@ -1586,7 +1594,11 @@ class NetworkTrainer:
                 skipped_dataloader = accelerator.skip_first_batches(train_dataloader, initial_step - 1)
                 initial_step = 1
 
-            for step, batch in enumerate(skipped_dataloader or train_dataloader):
+            loader = skipped_dataloader or train_dataloader
+            batches = enumerate(loader)
+            if perf.recorder:
+                batches = perf.batches(batches, epoch, len(loader), initial_step)
+            for step, batch in batches:
                 current_step.value = global_step
                 if initial_step > 0:
                     initial_step -= 1
@@ -1616,7 +1628,9 @@ class NetworkTrainer:
                         train_unet=train_unet,
                     )
 
+                    perf.stage("backward")
                     accelerator.backward(loss)
+                    perf.stage("optimizer")
                     if accelerator.sync_gradients:
                         self.all_reduce_network(accelerator, network)  # sync DDP grad manually
                         if args.max_grad_norm != 0.0:
@@ -1658,6 +1672,7 @@ class NetworkTrainer:
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
+                    perf.finish(accelerator)
                     progress_bar.update(1)
                     global_step += 1
 
@@ -1683,6 +1698,7 @@ class NetworkTrainer:
                             )
 
                             if args.save_state:
+                                perf.stage("save_state")
                                 checkpoint_io.save_and_remove_state_stepwise(args, accelerator, global_step)
 
                             remove_step_no = checkpoint_io.get_remove_step_no(args, global_step)
@@ -1721,6 +1737,7 @@ class NetworkTrainer:
                     accelerator.unwrap_model(network).eval()
                     rng_states = switch_rng_state(args.validation_seed if args.validation_seed is not None else args.seed)
 
+                    perf.stage("validation")
                     self._run_validation_loop(
                         mode="step",
                         accelerator=accelerator,
@@ -1767,6 +1784,7 @@ class NetworkTrainer:
                 accelerator.unwrap_model(network).eval()
                 rng_states = switch_rng_state(args.validation_seed if args.validation_seed is not None else args.seed)
 
+                perf.stage("validation")
                 self._run_validation_loop(
                     mode="epoch",
                     accelerator=accelerator,
@@ -1829,6 +1847,7 @@ class NetworkTrainer:
                         self._remove_model(args=args, accelerator=accelerator, old_ckpt_name=remove_ckpt_name)
 
                     if args.save_state:
+                        perf.stage("save_state")
                         checkpoint_io.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1)
 
             self.sample_images(accelerator, args, epoch + 1, global_step, accelerator.device, vae, tokenizers, text_encoder, unet)
@@ -1847,6 +1866,7 @@ class NetworkTrainer:
         optimizer_eval_fn()
 
         if is_main_process and (args.save_state or args.save_state_on_train_end):
+            perf.stage("save_state")
             checkpoint_io.save_state_on_train_end(args, accelerator)
 
         if is_main_process:

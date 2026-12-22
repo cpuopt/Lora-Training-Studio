@@ -17,6 +17,7 @@ from library.memory_trace import MemoryTrace
 from tqdm import tqdm
 
 import torch
+from library.training_perf import perf
 import torch.nn as nn
 import torch.distributed as dist
 from torch.types import Number
@@ -627,6 +628,7 @@ class NetworkTrainer:
         return True  # default for other than HunyuanImage
 
     def train(self, args):
+        perf.start(torch.cuda, scale=8)
         session_id = random.randint(0, 2**32)
         training_started_at = time.time()
         setup_logging(args, reset=True)
@@ -779,6 +781,7 @@ class NetworkTrainer:
             vae.requires_grad_(False)
             vae.eval()
 
+            perf.stage("cache_latents")
             train_dataset_group.new_cache_latents(vae, accelerator)
             if val_dataset_group is not None:
                 val_dataset_group.new_cache_latents(vae, accelerator)
@@ -802,7 +805,10 @@ class NetworkTrainer:
         text_encoder_outputs_caching_strategy = self.get_text_encoder_outputs_caching_strategy(args)
         if text_encoder_outputs_caching_strategy is not None:
             strategy_base.TextEncoderOutputsCachingStrategy.set_strategy(text_encoder_outputs_caching_strategy)
+        if getattr(args, "cache_text_encoder_outputs", False):
+            perf.stage("cache_text")
         self.cache_text_encoder_outputs_if_needed(args, accelerator, unet, vae, text_encoders, train_dataset_group, weight_dtype)
+        perf.stage("training")
         if val_dataset_group is not None:
             self.cache_text_encoder_outputs_if_needed(args, accelerator, unet, vae, text_encoders, val_dataset_group, weight_dtype)
         memory_trace.mark("text_cache_or_encoder_placement.after", models={f"text_encoder_{i}": te for i, te in enumerate(text_encoders)})
@@ -1504,6 +1510,7 @@ class NetworkTrainer:
             if state_tracker["current_step"] is not None:
                 initial_step = state_tracker["current_step"]
 
+        perf.offset = initial_step
         if initial_step > 0:
             assert (
                 args.max_train_steps > initial_step
@@ -1549,6 +1556,7 @@ class NetworkTrainer:
 
         # function for saving/removing
         def save_model(ckpt_name, unwrapped_nw, steps, epoch_no, force_sync_upload=False):
+            perf.stage("save")
             os.makedirs(args.output_dir, exist_ok=True)
             ckpt_file = os.path.join(args.output_dir, ckpt_name)
 
@@ -1765,6 +1773,11 @@ class NetworkTrainer:
                     initial_step = 1
                 batch_source = enumerate(skipped_dataloader or train_dataloader)
 
+            if perf.recorder:
+                if phase_dataloaders:
+                    batch_source = perf.batches(batch_source, epoch, len(train_dataloader) - initial_step)
+                else:
+                    batch_source = perf.batches(batch_source, epoch, len(skipped_dataloader or train_dataloader), initial_step)
             for step, batch in batch_source:
                 memory_trace.begin_step(global_step, batch)
                 current_step.value = global_step
@@ -1801,7 +1814,9 @@ class NetworkTrainer:
                     profiler.on_fwd_done()
                     memory_trace.mark("forward_and_loss.after", detail=True)
 
+                    perf.stage("backward")
                     accelerator.backward(loss)
+                    perf.stage("optimizer")
                     memory_trace.mark("backward.after", detail=True)
 
                     profiler.on_bwd_done()
@@ -1873,6 +1888,7 @@ class NetworkTrainer:
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
+                    perf.finish(accelerator)
                     progress_bar.update(1)
                     global_step += 1
 
@@ -1892,6 +1908,7 @@ class NetworkTrainer:
 
                             if args.save_state:
                                 memory_trace.mark("save_state.step.before")
+                                perf.stage("save_state")
                                 train_util.save_and_remove_state_stepwise(args, accelerator, global_step)
                                 memory_trace.mark("save_state.step.after")
 
@@ -1925,6 +1942,7 @@ class NetworkTrainer:
                 # VALIDATION PER STEP
                 should_validate_step = args.validate_every_n_steps is not None and global_step % args.validate_every_n_steps == 0
                 if accelerator.sync_gradients and validation_steps > 0 and should_validate_step:
+                    perf.stage("validation")
                     optimizer_eval_fn()
                     accelerator.unwrap_model(network).eval()
                     rng_states = switch_rng_state(args.validation_seed if args.validation_seed is not None else args.seed)
@@ -2003,6 +2021,7 @@ class NetworkTrainer:
             )
 
             if should_validate_epoch and len(val_dataloader) > 0:
+                perf.stage("validation")
                 optimizer_eval_fn()
                 accelerator.unwrap_model(network).eval()
                 rng_states = switch_rng_state(args.validation_seed if args.validation_seed is not None else args.seed)
@@ -2096,6 +2115,7 @@ class NetworkTrainer:
 
                     if args.save_state:
                         memory_trace.mark("save_state.epoch.before")
+                        perf.stage("save_state")
                         train_util.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1)
                         memory_trace.mark("save_state.epoch.after")
 
@@ -2119,6 +2139,7 @@ class NetworkTrainer:
 
         if (is_main_process or tp_collective_save) and (args.save_state or args.save_state_on_train_end):
             memory_trace.mark("save_state.final.before")
+            perf.stage("save_state")
             train_util.save_state_on_train_end(args, accelerator)
             memory_trace.mark("save_state.final.after")
 

@@ -124,7 +124,7 @@ function prepareTraining(c,ds,jobPath,global,native=x=>x,options={}) {
   const file=path.join(jobPath,'_moss_config.toml');fs.writeFileSync(file,TOML.stringify(merged),'utf8');
   const stages=[...(options.skipPreflight?[]:[preflightStage()]),{phase:'training',args:['-m','accelerate.commands.launch','--num_processes','1','--num_machines','1','--mixed_precision','bf16','--num_cpu_threads_per_process','1',RUNNER,'train','--config_file',file]}];
   fs.writeFileSync(path.join(jobPath,'_moss_launch.json'),JSON.stringify({revision:REVISION,python:rt.python,cwd:rt.cwd,stages},null,2));
-  return {rt,stages,gpuIds:c.gpu_ids||'0',label:'MOSS'};
+  return {rt,stages,gpuIds:c.gpu_ids||'0',label:'MOSS',perf:require('./perf/settings').monitoring(c,'moss_image')};
 }
 function prepareGeneration(c,jobPath,global,request,native=x=>x,options={}) {
   M.validate(c);const rt=runtime(global,native),models=checkModels(rt,c.moss_arguments.flavour);

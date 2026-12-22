@@ -23,6 +23,10 @@ function toggle() { open.value = !open.value }
           <strong>{{info.title}}</strong>
           <p><b>含义：</b>{{info.meaning}}</p>
           <p><b>作用：</b>{{info.effect}}</p>
+          <div v-if="info.impact" class="field-help-impact">
+            <p><b>显存影响：</b>{{info.impact.vram}}</p>
+            <p><b>性能影响：</b>{{info.impact.speed}}</p>
+          </div>
           <div v-if="info.notes.length" class="field-help-notes"><b>兼容与注意：</b><ul><li v-for="note in info.notes" :key="note">{{note}}</li></ul></div>
           <p v-if="note && !info.notes.includes(note)" class="field-help-extra">{{note}}</p>
         </div>

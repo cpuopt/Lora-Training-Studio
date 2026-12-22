@@ -48,7 +48,13 @@
     if(typeof v!=='number'||!Number.isFinite(v)||v<min||v>max||(integer&&!Number.isInteger(v))) throw Error(`${name}: invalid number (${min}..${max})`);
   }
   function validate(c) {
-    keys(c,['architecture','gpu_ids','training_arguments','network_arguments','moss_arguments'],'config');
+    keys(c,['architecture','gpu_ids','training_arguments','network_arguments','moss_arguments','performance_arguments'],'config');
+    if (c.performance_arguments !== undefined) {
+      const p = c.performance_arguments;
+      keys(p,['perf_mode','perf_start_step'],'performance_arguments');
+      if (!['off','light','detail'].includes(p.perf_mode ?? 'off')) throw Error('Invalid performance monitoring mode');
+      number(p.perf_start_step ?? 0,'perf_start_step',0,1e9,true);
+    }
     if(c.architecture!=='moss_image') throw Error('Expected explicit MOSS architecture');
     if(!/^\d+$/.test(String(c.gpu_ids||'0'))) throw Error('MOSS supports one GPU only');
     const t=c.training_arguments, n=c.network_arguments, m=c.moss_arguments;

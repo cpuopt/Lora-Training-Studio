@@ -360,6 +360,9 @@ class SingleStreamDiT(nn.Module):
     # Block swap (CPU offloading of the main SingleStreamBlocks). Mirrors the other
     # musubi architectures: the trainer calls enable_block_swap + move_to_device_except_swap_blocks
     # at load, and the per-block wait/submit in forward streams blocks between CPU and GPU.
+    def max_blocks_to_swap(self) -> int:
+        return max(0, len(self.blocks) - 2)
+
     def enable_block_swap(self, num_blocks: int, config: BlockSwapConfig):
         self.blocks_to_swap = num_blocks
         num_main_blocks = len(self.blocks)
@@ -369,6 +372,20 @@ class SingleStreamDiT(nn.Module):
             f"Krea 2: Block swap enabled. Swapping {num_blocks} of {num_main_blocks} blocks "
             f"to device {config.device}. Supports backward: {config.supports_backward}"
         )
+
+    def reconfigure_block_swap(self, num_blocks: int, config: BlockSwapConfig):
+        """Dynamically tear down the current offloader (if any) and re-enable block swap with ``num_blocks``."""
+        max_swap = self.max_blocks_to_swap()
+        if num_blocks <= 0 or num_blocks > max_swap:
+            raise ValueError(f"Cannot reconfigure blocks_to_swap to {num_blocks} (valid range: 1..{max_swap})")
+        if self.offloader is not None:
+            self.offloader.teardown()
+            self.offloader = None
+        if config.device.type == "cuda":
+            torch.cuda.synchronize(config.device)
+            torch.cuda.empty_cache()
+        self.enable_block_swap(num_blocks, config)
+        self.prepare_block_swap_before_forward()
 
     def move_to_device_except_swap_blocks(self, device: torch.device):
         # Assume the model is on CPU; keep the swap blocks on CPU to reduce peak memory.

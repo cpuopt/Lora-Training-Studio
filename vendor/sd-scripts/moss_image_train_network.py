@@ -4,6 +4,7 @@ import argparse
 from typing import Any, Optional, Union
 
 import torch
+from library.training_perf import perf
 import torch.nn as nn
 from accelerate import Accelerator
 from library.device_utils import init_ipex, clean_memory_on_device
@@ -379,10 +380,14 @@ class MossImageNetworkTrainer(train_network.NetworkTrainer):
             noisy_model_input.requires_grad_(True)
             prompt_embeds.requires_grad_(True)
 
+        if is_train:
+            perf.forward(latents, prompt_embeds)
         with torch.set_grad_enabled(is_train), accelerator.autocast():
             model_pred = dit(noisy_model_input, timesteps, prompt_embeds, attn_mask)
 
         # Rectified flow target: v = noise - x0
+        if is_train:
+            perf.stage("loss")
         target = noise - latents
 
         # 1 for logit_normal (the official training uses no loss weighting)

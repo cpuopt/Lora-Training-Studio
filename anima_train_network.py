@@ -6,6 +6,7 @@ import os
 from typing import Any, Optional, Union
 
 import torch
+from library.training_perf import perf
 from accelerate import Accelerator
 from library.device_utils import init_ipex, clean_memory_on_device
 from library.memory_trace import trace_mark, cpu_prompt_outputs
@@ -373,6 +374,8 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         )
 
         # Prepare block swap
+        if is_train:
+            perf.forward(latents, prompt_embeds)
         if self.is_swapping_blocks:
             accelerator.unwrap_model(unet).prepare_block_swap_before_forward()
 
@@ -493,6 +496,8 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             args, accelerator, noise_scheduler, latents, batch,
             text_encoder_conds, unet, network, weight_dtype, train_unet, is_train=is_train,
         )
+        if is_train:
+            perf.stage("loss")
 
         trace_mark(args, "batch.dit_forward.after", detail=True, is_train=is_train)
         huber_c = train_util.get_huber_threshold_if_needed(args, timesteps, noise_scheduler)

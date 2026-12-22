@@ -9,6 +9,7 @@ wan_train_network.py, ...).
 
 import ast
 import asyncio
+import gc
 import importlib
 import argparse
 import math
@@ -17,6 +18,7 @@ import sys
 import random
 import time
 import json
+import traceback
 from dataclasses import dataclass, field
 from multiprocessing import Value
 from typing import Any, List, Optional
@@ -1912,6 +1914,61 @@ class NetworkTrainer:
         # resume from local or huggingface. accelerator.step is set
         self.resume_from_local_or_hf_if_specified(accelerator, args)  # accelerator.load_state(args.resume)
 
+    @staticmethod
+    def _is_cuda_oom(exc: BaseException) -> bool:
+        if isinstance(exc, torch.OutOfMemoryError):
+            return True
+        if isinstance(exc, RuntimeError):
+            msg = str(exc).lower()
+            return "out of memory" in msg or "cuda error: out of memory" in msg
+        return False
+
+    def is_auto_block_swap_enabled(self, args) -> bool:
+        return False
+
+    def try_increase_block_swap_on_oom(self, args, accelerator, transformer, epoch_num: int, exc: BaseException):
+        return None
+
+    def _capture_window_state(self, accelerator, loss_recorder):
+        rng_state = {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch_cpu": torch.get_rng_state(),
+            "torch_cuda": (
+                torch.cuda.get_rng_state(accelerator.device)
+                if accelerator.device.type == "cuda" and torch.cuda.is_available()
+                else None
+            ),
+        }
+        grad_state = getattr(accelerator, "gradient_state", None)
+        accum_state = {
+            "step": getattr(accelerator, "step", 0),
+            "sync_gradients": getattr(grad_state, "sync_gradients", True) if grad_state is not None else True,
+            "end_of_dataloader": getattr(grad_state, "end_of_dataloader", False) if grad_state is not None else False,
+        }
+        loss_state = (list(loss_recorder.loss_list), loss_recorder.loss_total)
+        pool_state = list(self.timestep_range_pool)
+        return rng_state, accum_state, loss_state, pool_state
+
+    def _restore_window_state(self, accelerator, loss_recorder, snapshot):
+        rng_state, accum_state, loss_state, pool_state = snapshot
+        random.setstate(rng_state["python"])
+        np.random.set_state(rng_state["numpy"])
+        torch.set_rng_state(rng_state["torch_cpu"])
+        if rng_state["torch_cuda"] is not None and accelerator.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.set_rng_state(rng_state["torch_cuda"], accelerator.device)
+        if hasattr(accelerator, "step"):
+            accelerator.step = accum_state["step"]
+        grad_state = getattr(accelerator, "gradient_state", None)
+        if grad_state is not None:
+            if hasattr(grad_state, "sync_gradients"):
+                grad_state.sync_gradients = accum_state["sync_gradients"]
+            if hasattr(grad_state, "end_of_dataloader"):
+                grad_state.end_of_dataloader = accum_state["end_of_dataloader"]
+        loss_recorder.loss_list = list(loss_state[0])
+        loss_recorder.loss_total = loss_state[1]
+        self.timestep_range_pool = list(pool_state)
+
     def _run_training_loop(
         self,
         args,
@@ -2201,12 +2258,8 @@ class NetworkTrainer:
 
             accelerator.unwrap_model(network).on_epoch_start(transformer)
 
-            batches = perf.batches(train_dataloader, epoch + 1 + epoch_offset, step_offset + 1) if perf.enabled else train_dataloader
-            for step, batch in enumerate(batches):
-                # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
-
-                latents = batch["latents"]
-
+            def _execute_micro_batch(cur_batch):
+                latents = cur_batch["latents"]
                 with accelerator.accumulate(training_model):
                     accelerator.unwrap_model(network).on_step_start()
 
@@ -2220,7 +2273,7 @@ class NetworkTrainer:
                         accelerator,
                         transformer,
                         network,
-                        batch,
+                        cur_batch,
                         latents,
                         noise,
                         noise_scheduler,
@@ -2257,6 +2310,50 @@ class NetworkTrainer:
 
                     self.on_post_optimizer_step(args, accelerator, network, transformer, accelerator.sync_gradients, global_step)
 
+                return loss.detach().item(), loss_metrics, grad_metrics
+
+            accum_window = []
+            window_snapshot = None
+            batches = perf.batches(train_dataloader, epoch + 1 + epoch_offset, step_offset + 1) if perf.enabled else train_dataloader
+            for step, batch in enumerate(batches):
+                # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
+
+                if not accum_window:
+                    window_snapshot = self._capture_window_state(accelerator, loss_recorder)
+                accum_window.append((step, batch))
+                replay_start = len(accum_window) - 1
+                replaying = False
+
+                while True:
+                    try:
+                        for replay_idx in range(replay_start, len(accum_window)):
+                            cur_step, cur_batch = accum_window[replay_idx]
+                            if replaying and perf.enabled:
+                                perf.start_micro(step_offset + 1 + perf.completed, epoch + 1 + epoch_offset)
+                                perf.stage("prepare")
+                            current_loss, loss_metrics, grad_metrics = _execute_micro_batch(cur_batch)
+                            loss_recorder.add(epoch=epoch, step=cur_step, loss=current_loss)
+                        break
+                    except (torch.OutOfMemoryError, RuntimeError) as exc:
+                        if not self._is_cuda_oom(exc) or not self.is_auto_block_swap_enabled(args):
+                            raise
+                        traceback.clear_frames(exc.__traceback__)
+                        # AcceleratedOptimizer.zero_grad() is a no-op when sync_gradients is False;
+                        # clear gradients directly on the underlying optimizer so accumulated micro-batches are wiped.
+                        getattr(optimizer, "optimizer", optimizer).zero_grad(set_to_none=True)
+                        gc.collect()
+                        clean_memory_on_device(accelerator.device)
+                        adjusted = self.try_increase_block_swap_on_oom(
+                            args, accelerator, transformer, epoch + 1 + epoch_offset, exc
+                        )
+                        if adjusted is None:
+                            raise
+                        self._restore_window_state(accelerator, loss_recorder, window_snapshot)
+                        if perf.enabled:
+                            perf.reset_for_retry()
+                        replay_start = 0
+                        replaying = True
+
                 if args.scale_weight_norms:
                     keys_scaled, mean_norm, maximum_norm = accelerator.unwrap_model(network).apply_max_norm_regularization(
                         args.scale_weight_norms, accelerator.device
@@ -2267,6 +2364,8 @@ class NetworkTrainer:
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
+                    accum_window.clear()
+                    window_snapshot = None
                     progress_bar.update(1)
                     global_step += 1
                     if perf.enabled:
@@ -2299,10 +2398,8 @@ class NetworkTrainer:
                                     remove_model(remove_ckpt_name)
                         optimizer_train_fn()
 
-                current_loss = loss.detach().item()
                 if accelerator.sync_gradients and global_step == 1:
                     train_utils.reset_progress_bar_timing(progress_bar)
-                loss_recorder.add(epoch=epoch, step=step, loss=current_loss)
                 avr_loss: float = loss_recorder.moving_average
                 logs = {"avr_loss": avr_loss}  # , "lr": lr_scheduler.get_last_lr()[0]}
                 progress_bar.set_postfix(**logs)

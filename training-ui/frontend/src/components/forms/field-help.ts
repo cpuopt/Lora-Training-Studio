@@ -1,6 +1,7 @@
 import type { HelpScope } from './help-context'
 
-export interface FieldExplanation { title: string; meaning: string; effect: string; notes: string[] }
+export interface FieldImpact { vram: string; speed: string }
+export interface FieldExplanation { title: string; meaning: string; effect: string; impact?: FieldImpact; notes: string[] }
 type Entry = [title: string, meaning: string, effect: string, ...notes: string[]]
 // Descriptions follow this repository's trainer implementations and UI validators,
 // not generic guarantees about every PyTorch version or third-party backend.
@@ -44,7 +45,7 @@ const training: Record<string, Entry> = {
   cache_text_encoder_variants: ['逐次文本变体缓存', 'Anima 在训练前为每张图的各轮次、各次重复预生成文本编码。开启后自动使用磁盘文本缓存。', '支持 Tags 打乱、keep_tokens、Tag Dropout 和 Caption Dropout，训练阶段可卸载 Qwen3。相同配置断点续训读取对应版本。', '预处理时间和磁盘占用按使用次数增长；修改 caption、随机种子、模型文件或文本增强配置会生成新缓存。暂不支持 token warmup 和分辨率日程。'],
   memory_trace: ['显存节点日志', '在加载、缓存、前后向、优化器、采样和保存节点记录显存。', '输出活跃张量、预留缓存、区间峰值，以及 Windows 进程专用 / 共享 GPU 内存。详细 JSONL 保存在任务 logs 目录。', '用于定位内存增长区间；与显存内容监控分开开关。'],
   memory_trace_sync: ['同步显存诊断', '诊断节点等待 CUDA 操作完成后再采样。', '便于把峰值对应到具体训练阶段。', '会影响吞吐，只在排查期间开启；Windows 计数器仍可能有刷新延迟。'],
-  timestep_sample_method: ['训练噪声时间步采样', '决定各噪声程度在训练中被抽到的概率。', 'logit_normal 偏向中间阶段；uniform 在应用 shift 前均匀抽样。', '不是推理采样器。最终分布还受 sigmoid_scale 与 discrete_flow_shift 影响。'],
+  timestep_sample_method: ['训练噪声时间步采样', '决定各噪声程度在训练中被抽到的概率。', 'logit_normal：对数正态分布，偏向中等噪声区间（t ≈ 0.5）；uniform：在应用 Flow Shift 前于 [0, 1] 均匀抽样。', '不是推理采样器。最终分布还受 sigmoid_scale 与 discrete_flow_shift 影响。'],
   timestep_sampling: ['训练时间步分布', '选择当前架构的训练噪声抽样策略。', '改变不同噪声阶段的训练机会，不是图片生成的 sampler。', '可选策略由架构决定，Anima、Krea 2、MOSS 的名称不能直接互换。'],
   discrete_flow_shift: ['训练 Flow Shift', '对训练噪声时间步的分布施加偏移。', '在 Anima 的该变换中，1 不偏移，大于 1 偏向更高噪声，小于 1 偏向更低噪声。', '应为正数；与采样方法共同生效。并非推理 CFG，也不要求训练和推理所有采样参数同名同值。'],
   fp8_scaled: ['动态缩放 FP8', 'Krea 2 对底模权重采用动态缩放的 FP8 加载策略。', '将 28 个主干 Block 的 Linear 权重减半以降低显存，前向按需反量化回 BF16。', '使用原始 BF16 模型文件；此界面将 fp8_base 与 fp8_scaled 成对设置，与 ConvRot INT8 互斥，不是训练输出保存精度。'],
@@ -75,6 +76,7 @@ const training: Record<string, Entry> = {
   vram_guard_mode: ['显存保护策略', '控制 Windows VRAM Guard 计算分配上限的方式：自动、自定义或关闭。', '自动模式取“显存上限 (%)”与“启动时可用显存 − 最低预留”的较小值（不会强行抬高于可用显存）；自定义模式直接按显存上限百分比生效。', '若启动时其他程序占用了大量显存，自动模式可能使上限低于训练峰值并提示释放显存或增加 Block Swap。'],
   vram_guard_max_percent: ['显存上限 (%)', '允许 PyTorch CUDA 缓存分配器在单卡总显存中预留的最大百分比（25–98%）。', '限制缓存无节制扩张；默认 92% 在 16 GiB 卡上约 14.7 GiB，可留出桌面与驱动余量。', '设得过低可能提前触发 OOM；设得过高在 Windows 上可能仍触发 WDDM 共享内存换页。'],
   vram_guard_reserve_mb: ['最低预留 (MiB)', '自动模式下，在启动时刻可用显存基础上额外扣除的保护余量（默认 512 MiB）。', '吸收训练期间 Windows 桌面合成器（DWM）与其他进程的轻微显存波动，防止撞穿物理显存边界。', '仅自动模式参与计算上限，自定义模式仅用于越界风险提示。'],
+  vram_guard_auto_block_swap: ['OOM 时自动增加 Blocks to Swap', '仅反应式保护：在训练步骤捕获 CUDA OOM 异常时，自动将 Blocks to Swap 每次 +1 并重算当前梯度累积窗口。', '自动清理失败步与本累积窗口的已累积梯度、恢复随机状态与累积计数并无缝续训，直至达到模型最大可交换层数（Krea 2 为 26）；并在性能监控时间线上打标。', '建议配合 Windows VRAM Guard 使用，让显存触顶时稳定触发可捕获的 OOM 而非 WDDM 换页；若启用 Torch Compile，调整后允许自动重编译。'],
   cuda_alloc_max_split_size_mb: ['CUDA 分配拆分上限 (max_split_size_mb，实验)', '高级实验项：向训练进程的 PYTORCH_CUDA_ALLOC_CONF 追加 max_split_size_mb（0 表示关闭）。', '仅在确认存在大量不可复用分裂块（inactive_split_bytes 持续异常偏高）并反复 OOM 时用于缓解碎片。', '默认仅注入 garbage_collection_threshold:0.8 且仅作用于训练阶段；盲目开启可能降低大张量缓存复用率并损失性能。'],
 }
 
@@ -145,6 +147,181 @@ const network: Record<string, Entry> = {
   layer_enabled: ['此层参与训练', '决定是否为当前层创建并训练适配器。', '关闭可以排除此层并减少参数开销。', '关闭后该层 Rank / Alpha / Factor 不再参与；不是冻结整个底模或删除模型原有层。'],
 }
 
+const impacts: Record<string, FieldImpact> = {
+  'training.optimizer_type': {
+    vram: '中 — 8-bit（如 AdamW8bit）比 FP32 AdamW 节省约 50%–75% 优化器状态显存；Full Finetune 下差异极大。',
+    speed: '低 — 优化器更新仅占单步耗时极小比例（约 1%–3%），对吞吐影响很小。',
+  },
+  'training.mixed_precision': {
+    vram: '极高 — BF16 / FP16 相比 FP32 可将权重与激活显存直接减半。',
+    speed: '极高 — 启用 Tensor Core 加速，训练吞吐通常提升 2× 以上。',
+  },
+  'training.max_data_loader_n_workers': {
+    vram: '无（占主机 RAM）— 不占 GPU 显存，每个 worker 会增加系统内存占用。',
+    speed: '低–中 — 仅在数据读取成为瓶颈时提速；已开启磁盘缓存时 2–4 即可，过高反而增加开销。',
+  },
+  'training.persistent_data_loader_workers': {
+    vram: '无（占主机 RAM）— 跨轮常驻 worker 进程，持续占用主机内存，不占 GPU 显存。',
+    speed: '低 — 仅消除每轮切换时的进程冷启动停顿，不影响单步计算速度。',
+  },
+  'training.gradient_accumulation_steps': {
+    vram: '无–极低 — 不增加单次前向/反向激活峰值，仅保留一份累积梯度。',
+    speed: '低 — 仅略微摊薄优化器更新开销，总样本吞吐基本不变。',
+  },
+  'training.gradient_checkpointing': {
+    vram: '极高（大幅降低）— 反向时按块重算激活，可减少约 50%–70% 激活显存（中低显存卡必备）。',
+    speed: '高（明显变慢）— 反向阶段需重跑一次前向计算，单步耗时通常增加约 25%–35%。',
+  },
+  'training.activation_offload': {
+    vram: '中–高（降低）— 将检查点保存的层间激活卸至系统内存，可减少约 1–3 GiB 显存占用。',
+    speed: '高（明显变慢）— 每层前后向都需跨 PCIe 同步拷贝激活，单步耗时通常增加 30%–70%。',
+  },
+  'training.cpu_offload_checkpointing': {
+    vram: '中–高（降低）— 将检查点激活转存主机内存，降低 GPU 激活峰值。',
+    speed: '高（明显变慢）— 频繁 PCIe 双向传输会引入显著的同步停顿。',
+  },
+  'training.unsloth_offload_checkpointing': {
+    vram: '中–高（降低）— 降低检查点激活在显存中的驻留量。',
+    speed: '中–高（变慢）— 异步卸载可减轻部分停顿，但仍受 PCIe 带宽与重算开销影响。',
+  },
+  'training.blocks_to_swap': {
+    vram: '极高（线性降低）— 按交换块数线性减少常驻底模权重显存，同时等量增加主机内存占用。',
+    speed: '低–中 — 传统双向交换变慢明显；搭配 H2D-only 与双缓冲预取时可大部分隐藏传输开销。',
+  },
+  'training.block_swap_h2d_only': {
+    vram: '中（略增环形缓冲）— 需在 GPU 预留 Ring Size 个块槽位（Krea 2 单块约 0.40 GiB），总体仍大幅省显存。',
+    speed: '高（显著提速）— 彻底省去 Device→Host 回写并支持异步预取重叠，吞吐远高于双向交换。',
+  },
+  'training.block_swap_ring_size': {
+    vram: '中（每 +1 多占 ~0.40 GiB）— 2 为双缓冲，1 可再省 1 个块槽位显存；超过 2 通常无额外收益。',
+    speed: '中（设为 1 会变慢）— 2 允许下一块预取与当前块计算重叠；降为 1 会取消重叠并增加等待。',
+  },
+  'training.use_pinned_memory_for_block_swap': {
+    vram: '低（占主机 RAM / 共享显存）— 不占专用显存，但在 Windows WDDM 下会计入共享 GPU 内存并锁定主机内存。',
+    speed: '低–中（视平台而定）— 通常可提升 PCIe 拷贝吞吐；主机内存吃紧或特定驱动下可能无收益，建议实测。',
+  },
+  'training.fp8_scaled': {
+    vram: '极高（底模权重减半）— 将 28 个主干 Block 权重压缩为 FP8，节省约 50% 底模显存。',
+    speed: '低–中 — 前向需按需反量化回 BF16，吞吐通常略低于融合 INT8 GEMM 的 ConvRot INT8。',
+  },
+  'training.convrot_int8': {
+    vram: '极高（底模权重减半）— 与 FP8 同等节省约 50% 底模权重显存（Krea 2 主干约减半至 ~11.5 GiB）。',
+    speed: '中–高（快于 FP8）— 前向走融合 Triton INT8 GEMM 免反量化；缺失 Triton 回退为 BF16 反量化则会明显变慢。',
+  },
+  'training.convrot_int8_bwd': {
+    vram: '极低 — bf16 与 int8 峰值显存差异很小（bf16 临时反量化张量略大）。',
+    speed: '低（约 0%–5%）— 开启梯度检查点时反向以重算为主，int8 提速有限但会引入轻微梯度量化误差。',
+  },
+  'training.convrot_lora_fusion': {
+    vram: '低（略微降低）— 减少中间临时张量分配，轻微缓解峰值显存与分配器压力。',
+    speed: '低–中（小幅提速）— 合并底模与 LoRA 矩阵乘，减少内核启动与显存读写。',
+  },
+  'training.convrot_int8_text_encoder': {
+    vram: '高（仅缓存阶段）— 文本编码器权重减半，降低缓存阶段显存，不影响训练阶段。',
+    speed: '低（仅缓存阶段）— 仅影响文本预编码阶段速度，不影响训练单步耗时。',
+  },
+  'training.attention': {
+    vram: '低–中 — SDPA、FlashAttention 与 xformers 均避免 O(N²) 注意力矩阵，显存占用接近。',
+    speed: '低–中 — FlashAttention 在兼容卡与长序列下略快；未安装时选 SDPA 即可获得高效融合内核。',
+  },
+  'training.flash_attn': {
+    vram: '高（相对朴素注意力大幅降低）— 不物化完整注意力矩阵，高分辨率下显著省显存。',
+    speed: '中（提速）— 融合注意力内核减少显存读写，长序列/高分辨率下提升更明显。',
+  },
+  'training.split_attn': {
+    vram: '低–中（仅超大尺寸/大 batch 有效）— 分段计算以压低注意力峰值，batch=1 时收益很小。',
+    speed: '低（可能略慢）— 拆分增加内核调用次数，常规尺寸下不建议开启。',
+  },
+  'training.torch_compile': {
+    vram: '低–中（可能略增）— 编译图缓存与融合缓冲区会额外占用数百 MiB 显存与主机内存。',
+    speed: '中（稳定形状下提速）— 首次及新分辨率桶预热很慢；长训练稳定形状通常可提速 10%–25%。',
+  },
+  'training.compile': {
+    vram: '低–中（可能略增）— 编译缓存与融合缓冲区会额外占用数百 MiB 显存与主机内存。',
+    speed: '中（稳定形状下提速）— 首次及新桶编译耗时较长；配合 Block Swap 或量化层时提速幅度会打折。',
+  },
+  'training.compile_mode': {
+    vram: '低–中 — max-autotune 等模式会增加编译期与运行期显存、主机内存占用。',
+    speed: '中（预热大增、运行略快）— 更激进的模式编译极慢，多分辨率桶训练中容易得不偿失。',
+  },
+  'training.cuda_allow_tf32': {
+    vram: '无 — 不改变显存占用。',
+    speed: '低（约 1%–5%）— 仅加速部分 FP32 矩阵乘，BF16 主体不受影响；RTX 30/40/50 系可无痛开启。',
+  },
+  'training.cuda_cudnn_benchmark': {
+    vram: '极低 — 候选算法可能临时占用少量 workspace 显存。',
+    speed: '极低–负 — DiT 卷积占比极小，分桶尺寸变化反而增加搜索开销，通常保持关闭。',
+  },
+  'training.lowram': {
+    vram: '无 — 仅降低加载期主机 RAM 峰值，不节省 GPU 显存。',
+    speed: '极低 — 仅轻微影响启动加载耗时，不影响训练单步速度。',
+  },
+  'training.vae_batch_size': {
+    vram: '中（仅缓存阶段）— 增大线性提升 VAE 编码阶段显存峰值，不影响训练阶段。',
+    speed: '中（仅缓存阶段）— 增大可加快首次 Latent 缓存，不影响训练单步耗时。',
+  },
+  'training.text_encoder_batch_size': {
+    vram: '中（仅缓存阶段）— 增大提高文本编码阶段显存峰值（长文本更明显），不影响训练阶段。',
+    speed: '中（仅缓存阶段）— 增大可加快首次文本缓存，不影响训练单步耗时。',
+  },
+  'training.cache_latents_to_disk': {
+    vram: '极高（训练期大幅降低）— 训练时无需常驻 VAE，可省数 GiB 显存（消耗磁盘空间）。',
+    speed: '高（训练期明显提速）— 省去每步重复编码，仅首次启动多一次预编码耗时。',
+  },
+  'training.cache_text_encoder_outputs_to_disk': {
+    vram: '极高（训练期大幅降低）— 训练时可卸载冻结文本编码器，节省数 GiB 显存。',
+    speed: '高（训练期明显提速）— 省去每步文本前向计算，仅首次启动多一次预编码耗时。',
+  },
+  'training.memory_trace_sync': {
+    vram: '无 — 仅改变显存采集时机。',
+    speed: '中–高（明显变慢）— 强制 CUDA 同步会打断 GPU 流水线，仅排查问题时短时开启。',
+  },
+  'training.vram_guard_enabled': {
+    vram: '中（抑制预留膨胀）— 将 PyTorch 分配器限制在物理显存安全线内，防止缓存段突破专用显存。',
+    speed: '极高（防暴跌保护）— 正常训练无额外开销；可避免 Windows WDDM 换页导致的 2×–3× 突发降速。',
+  },
+  'training.vram_guard_mode': {
+    vram: '中 — 决定分配器上限的松紧程度（自动模式会结合启动可用显存动态收紧）。',
+    speed: '极低 — 正常范围内无损耗；关闭后在 Windows 上存在触发 WDDM 换页暴跌风险。',
+  },
+  'training.vram_guard_max_percent': {
+    vram: '中（直接决定可用上限）— 过低会提前 OOM；过高在 Windows 上可能失去防换页保护。',
+    speed: '极低 — 逼近峰值时可能触发少量缓存回收，通常无感；避免换页可保住满速。',
+  },
+  'training.vram_guard_reserve_mb': {
+    vram: '中 — 自动模式下直接从可用显存扣除，调大更稳妥但会略微收紧训练可用上限。',
+    speed: '极低 — 不影响正常计算速度，用于吸收桌面进程显存波动防止换页。',
+  },
+  'training.vram_guard_auto_block_swap': {
+    vram: '高（仅在 OOM 触发时释放显存）— 每次将 Blocks to Swap +1，自动释放约 1 层主干权重显存直至模型上限。',
+    speed: '平时无损耗 — 仅在触发 OOM 时重算当前梯度累积窗口，后续因多换出 1 块略有降速（开启 Compile 时会触发重编译）。',
+  },
+  'training.cuda_alloc_max_split_size_mb': {
+    vram: '低–中（仅碎片严重时有效）— 限制大块拆分以减少不可复用碎片，无严重碎片时收益甚微。',
+    speed: '负（可能变慢）— 降低大张量缓存复用率，未确认严重碎片 OOM 时请保持 0（关闭）。',
+  },
+  'dataset.resolution': {
+    vram: '极高（近似平方级增长）— 像素面积与注意力 token 数随边长平方增长（如 1024² 约比 768² 占 1.8×–2× 激活显存）。',
+    speed: '极高（近似平方级变慢）— 计算量随分辨率大幅上升，是影响单步耗时的最主要因素之一。',
+  },
+  'dataset.batch_size': {
+    vram: '极高（线性增长）— 激活显存峰值几乎与 batch_size 成正比（16 GiB 卡训 1024² 大模型通常只能为 1）。',
+    speed: '中–高（提升总吞吐）— 增大可提高 GPU 利用率，但单步耗时也会同步拉长。',
+  },
+  'dataset.max_bucket_reso': {
+    vram: '中–高 — 控制极端宽高比图片的最大尺寸，过大可能导致个别桶触发峰值 OOM。',
+    speed: '低–中 — 仅影响落入高分辨率桶的那部分样本的单步耗时。',
+  },
+  'network.training_type': {
+    vram: '极高 — Adapter 仅训少量附加参数；Full Finetune 需存全量梯度与优化器状态，显存成倍增长。',
+    speed: '中–高 — Full Finetune 参数更新与访存开销更大，整体吞吐低于 Adapter。',
+  },
+  'network.network_dim': {
+    vram: '低–中 — Adapter 参数、梯度与优化器状态随 Rank 线性增长（常规 Rank 仅占百 MiB 级）。',
+    speed: '极低–低 — 常规 Rank（8–64）对单步速度影响很小，仅极大 Rank（≥128）较明显。',
+  },
+}
+
 export const fieldHelpCatalog = { training, dataset, network }
 export function getFieldHelp(scope: HelpScope, key: string, architecture = 'anima', module = ''): FieldExplanation | undefined {
   let entry = fieldHelpCatalog[scope][key]
@@ -155,14 +332,45 @@ export function getFieldHelp(scope: HelpScope, key: string, architecture = 'anim
   }
   if (!entry) return undefined
   const [title, meaning, effect, ...notes] = entry
-  const result = { title, meaning, effect, notes }
+  const baseImpact = impacts[`${scope}.${key}`]
+  const result: FieldExplanation = { title, meaning, effect, ...(baseImpact ? { impact: { ...baseImpact } } : {}), notes }
+  if (scope === 'training' && key === 'timestep_sampling' && architecture === 'krea2') {
+    result.notes = [
+      'krea2_shift（推荐默认）：基于 Logit-Normal 采样，并按当前图片分辨率动态计算 Flow Shift（256²→1280² 线性插值），与 Krea 2 推理调度完全对齐。',
+      'shift：基于 Logit-Normal 采样，再叠加下方 Flow Shift 指定的固定偏移（>1 偏向高噪声）。',
+      'sigmoid(logit_normal)：标准对数正态分布 sigmoid(randn)，不额外偏移，样本集中在中等噪声区间（t ≈ 0.5）。',
+      'uniform：在 [0, 1] 区间均匀随机抽样，高低噪声阶段机会均等。',
+      'sigma：走噪声调度器离散 sigma 表与 weighting_scheme 密度采样路径；Krea 2 限定 weighting_scheme=none，通常优先使用 krea2_shift。',
+    ]
+  }
+  if (scope === 'training' && key === 'timestep_sampling' && architecture === 'moss_image') {
+    result.notes = [
+      'shift（默认）：基于 Logit-Normal 采样，叠加下方 Training Flow Shift 固定偏移。',
+      'flux_shift：基于 Logit-Normal 采样，按图像分辨率动态计算 Flux 风格 Flow Shift。',
+      'sigmoid(logit_normal)：标准对数正态分布 sigmoid(randn)，样本集中在中等噪声区间（t ≈ 0.5）。',
+      'uniform：在 [0, 1] 区间均匀随机抽样，高低噪声阶段机会均等。',
+      'sigma：按噪声调度器离散 sigma 表与 Loss Weighting 对应的密度路径采样。',
+    ]
+  }
   if (scope === 'training' && key === 'discrete_flow_shift' && architecture === 'krea2') {
     result.meaning = 'Krea 2 部分时间步策略使用的固定偏移系数。'
     result.effect = '对支持固定 shift 的策略调整训练时间步分布。'
     result.notes = ['krea2_shift 使用分辨率相关的偏移，此时本字段禁用；不要将固定值误认为该策略的实际偏移。']
   }
-  if (scope === 'training' && key === 'activation_offload' && architecture === 'krea2') result.notes = ['Krea 2 当前只提供 CPU 卸载，需要 Gradient Checkpointing；没有 Anima 的 Unsloth 选项，其他组合按后端验证。']
-  if (scope === 'training' && key === 'blocks_to_swap' && architecture === 'krea2') result.notes = ['Krea 2 当前单卡后端的交换配置；不能套用 Anima 的 FSDP / TP/SP 限制。与 Compile、FP8 和 CPU 激活卸载的实际组合需实测。']
+  if (scope === 'training' && key === 'activation_offload' && architecture === 'krea2') {
+    result.impact = {
+      vram: '高（约省 ~2.0 GiB）— 关闭时 28 层检查点输入留在显存（1024² 约占 ~2.0 GiB），开启后卸至主机内存。',
+      speed: '极高（明显变慢约 40%–70%）— 实测关闭后单步可大幅提速；显存不足时优先调高 Blocks to Swap，而非开启此项。',
+    }
+    result.notes = ['Krea 2 当前只提供 CPU 卸载，需要 Gradient Checkpointing；没有 Anima 的 Unsloth 选项，其他组合按后端验证。']
+  }
+  if (scope === 'training' && key === 'blocks_to_swap' && architecture === 'krea2') {
+    result.impact = {
+      vram: '极高（每块省 ~0.40 GiB）— ConvRot INT8 / FP8 下单块约 414 MiB，调高 2–5 块即可腾出 0.8–2.0 GiB 显存。',
+      speed: '极低（开启 H2D-only + Ring=2 时）— 异步预取与计算高度重叠，实测仅占总耗时约 1%；关闭 H2D-only 时会明显变慢。',
+    }
+    result.notes = ['Krea 2 当前单卡后端的交换配置；不能套用 Anima 的 FSDP / TP/SP 限制。与 Compile、FP8 和 CPU 激活卸载的实际组合需实测。']
+  }
   if (scope === 'dataset' && key === 'caption_dropout_rate' && architecture !== 'anima') result.notes = ['仅在当前后端支持的文本丢弃路径生效；不要假定所有模型都采用 Anima 的全局 embedding 迁移逻辑。']
   if (scope === 'network' && key === 'rank_dropout' && (architecture === 'krea2' || module.endsWith('lora_generic'))) result.notes = ['按当前原生 LoRA / LoKR 实现执行，不能照搬本项目 Anima LyCORIS 的输出通道语义；概率必须小于 1。']
   return result

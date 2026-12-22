@@ -15,10 +15,11 @@
 .config-tooltip { z-index:100; max-width:min(390px,calc(100vw - 24px)); max-height:var(--reka-tooltip-content-available-height); overflow-y:auto; border:1px solid var(--border); border-radius:9px; padding:13px 15px; background:var(--card); color:var(--foreground); box-shadow:0 8px 28px #0004; font-size:12px; line-height:1.65; overflow-wrap:anywhere; text-shadow:none; }
 .config-tooltip-arrow { fill:var(--card); }
 .field-help-content strong { display:block; margin-bottom:6px; color:var(--primary); font-size:13px; }
-.field-help-content p { margin:5px 0; }.field-help-notes { margin-top:8px; border-top:1px solid var(--border); padding-top:7px; }.field-help-notes ul { margin:4px 0 0; padding-left:17px; }.field-help-notes li+li { margin-top:4px; }.field-help-extra { color:var(--muted-foreground); }
+.field-help-content p { margin:5px 0; }.field-help-impact { margin-top:8px; border-top:1px solid var(--border); padding-top:7px; }.field-help-notes { margin-top:8px; border-top:1px solid var(--border); padding-top:7px; }.field-help-notes ul { margin:4px 0 0; padding-left:17px; }.field-help-notes li+li { margin-top:4px; }.field-help-extra { color:var(--muted-foreground); }
 @theme inline {
   --color-background: var(--background); --color-foreground: var(--foreground);
   --color-card: var(--card); --color-card-foreground: var(--foreground);
+  --color-popover: var(--card); --color-popover-foreground: var(--foreground);
   --color-primary: var(--primary); --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary); --color-secondary-foreground: var(--foreground);
   --color-muted: var(--muted); --color-muted-foreground: var(--muted-foreground);

@@ -57,6 +57,7 @@ function trainingEnv(config) {
     K2_VRAM_GUARD_MODE: String(k.vram_guard_mode ?? 'auto'),
     K2_VRAM_GUARD_MAX_PERCENT: String(k.vram_guard_max_percent ?? 92),
     K2_VRAM_GUARD_RESERVE_MB: String(k.vram_guard_reserve_mb ?? 512),
+    K2_VRAM_GUARD_AUTO_BLOCK_SWAP: k.vram_guard_auto_block_swap ? '1' : '0',
   };
   if (!process.env.PYTORCH_CUDA_ALLOC_CONF && !process.env.PYTORCH_ALLOC_CONF) {
     const parts = ['garbage_collection_threshold:0.8'];
@@ -145,8 +146,23 @@ async function resumeOptions(jobPath) {
       if ((await handle.read(header, 0, length, 8)).bytesRead !== length) continue;
       const meta = JSON.parse(header.toString('utf8'))?.__metadata__;
       if (!/^\d+$/.test(meta?.ss_epoch) || !/^\d+$/.test(meta?.ss_steps)) continue;
-      options.push({ name: entry.name, file, epoch: Number(meta.ss_epoch), steps: Number(meta.ss_steps),
-        state: completeState(state) ? state : null });
+      const finishedAt = Number(meta.ss_training_finished_at);
+      options.push({
+        name: entry.name,
+        file,
+        epoch: Number(meta.ss_epoch),
+        steps: Number(meta.ss_steps),
+        state: completeState(state) ? state : null,
+        outputName: typeof meta.ss_output_name === 'string' && meta.ss_output_name ? meta.ss_output_name : null,
+        learningRate: meta.ss_learning_rate != null && meta.ss_learning_rate !== '' ? String(meta.ss_learning_rate) : null,
+        lrScheduler: typeof meta.ss_lr_scheduler === 'string' && meta.ss_lr_scheduler ? meta.ss_lr_scheduler : null,
+        finishedAt: Number.isFinite(finishedAt) && finishedAt > 0 ? finishedAt : null,
+        modelHash: typeof meta.sshs_model_hash === 'string' && meta.sshs_model_hash ? meta.sshs_model_hash : null,
+        parentCheckpoint: typeof meta.krea2_parent_checkpoint === 'string' && meta.krea2_parent_checkpoint ? meta.krea2_parent_checkpoint : null,
+        parentHash: typeof meta.krea2_parent_hash === 'string' && meta.krea2_parent_hash ? meta.krea2_parent_hash : null,
+        parentOutputName: typeof meta.krea2_parent_output_name === 'string' && meta.krea2_parent_output_name ? meta.krea2_parent_output_name : null,
+        resumeMode: meta.krea2_resume_mode === 'weights' || meta.krea2_resume_mode === 'full' ? meta.krea2_resume_mode : null,
+      });
     } catch (error) {
       if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
     } finally {
@@ -336,9 +352,7 @@ function prepareGeneration(config, jobPath, global, request, nativePath = x => x
 }
 
 function monitoring(config) {
-  const k = config.krea2_arguments || {}, t = config.training_arguments || {};
-  return { mode: k.perf_mode || 'off', start: k.perf_start_step || 0, swap: t.blocks_to_swap,
-    pinned: !!t.use_pinned_memory_for_block_swap, backward: t.convrot_int8_bwd, preview: k.preview_base };
+  return require('./perf/settings').monitoring(config, 'krea2');
 }
 
 // A single owner spans all stages, including the gaps between child processes.

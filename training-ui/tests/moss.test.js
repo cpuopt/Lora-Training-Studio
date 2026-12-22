@@ -87,6 +87,30 @@ test('missing captions and duplicate stems fail before launching',t=>{
   assert.throws(()=>B.prepareTraining(M.defaults(),f.dataset,f.root,f.global));fs.unlinkSync(path.join(f.images,'fox.jpg'));fs.unlinkSync(path.join(f.images,'fox.txt'));
   assert.throws(()=>B.prepareTraining(M.defaults(),f.dataset,f.root,f.global));
 });
+test('monitoring is scoped to the trainer, outside parser options and preflight',async t=>{
+  const f=fixture(t),c=M.defaults();
+  c.performance_arguments={perf_mode:'detail',perf_start_step:451};
+  const p=B.prepareTraining(c,f.dataset,f.root,f.global);
+  assert.equal(p.perf.start,451);
+  assert.equal(p.perf.mode,'detail');
+  assert.doesNotMatch(fs.readFileSync(path.join(f.root,'_moss_config.toml'),'utf8'),/perf_/);
+  p.perfEnv={K2_PERF_DIR:f.root};
+  const seen=[];
+  const job=B.pipeline(p,{spawnProcess(cmd,args,opts){
+    seen.push(opts.env.K2_PERF_DIR);
+    const child=new EventEmitter();
+    child.stdout=child.stderr=new EventEmitter();
+    queueMicrotask(()=>child.emit('close',0));
+    return child;
+  }});
+  assert.equal(await job.start(),'completed');
+  assert.deepEqual(seen,[undefined,f.root]);
+  for(const bad of [{perf_mode:'bad'},{perf_start_step:0.1},{extra:true}]){
+    c.performance_arguments=bad;
+    assert.throws(()=>M.validate(c));
+  }
+});
+
 test('native training config and sampling snapshots preserve zero/empty values and resume',t=>{
   const f=fixture(t),c=M.defaults();c.training_arguments.sample_every_n_epochs=1;c.network_arguments.auto_resume_last_state=true;
   const state=path.join(f.root,'output','saved-state');fs.mkdirSync(state,{recursive:true});

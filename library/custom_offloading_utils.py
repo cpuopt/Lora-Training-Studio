@@ -3,6 +3,7 @@ import gc
 import time
 from typing import Any, Optional, Union, Callable, Tuple
 import torch
+from library.training_perf import perf
 import torch.nn as nn
 
 try:
@@ -42,7 +43,7 @@ def _synchronize_device(device: torch.device):
         torch.mps.synchronize()
 
 
-def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, layer_to_cuda: nn.Module):
+def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, layer_to_cuda: nn.Module, owner=None, block=None):
     assert layer_to_cpu.__class__ == layer_to_cuda.__class__
 
     weight_swap_jobs: list[Tuple[nn.Module, nn.Module, torch.Tensor, torch.Tensor]] = []
@@ -78,9 +79,11 @@ def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, laye
         stream.synchronize()
 
         # cpu to cuda
+        timing = perf.transfer(owner, block, jobs=weight_swap_jobs)
         for module_to_cpu, module_to_cuda, cuda_data_view, cpu_data_view in weight_swap_jobs:
             cuda_data_view.copy_(module_to_cuda.weight.data, non_blocking=True)
             module_to_cuda.weight.data = cuda_data_view
+        perf.end(timing)
 
     stream.synchronize()
     torch.cuda.current_stream().synchronize()  # this prevents the illegal loss value
@@ -132,20 +135,22 @@ class Offloader:
         self.futures = {}
         self.cuda_available = device.type == "cuda"
 
-    def swap_weight_devices(self, block_to_cpu: nn.Module, block_to_cuda: nn.Module):
+    def swap_weight_devices(self, block_to_cpu: nn.Module, block_to_cuda: nn.Module, owner=None, block=None):
         if self.cuda_available:
-            swap_weight_devices_cuda(self.device, block_to_cpu, block_to_cuda)
+            swap_weight_devices_cuda(self.device, block_to_cpu, block_to_cuda, owner, block)
         else:
             swap_weight_devices_no_cuda(self.device, block_to_cpu, block_to_cuda)
 
     @disable_compiler
     def _submit_move_blocks(self, blocks, block_idx_to_cpu, block_idx_to_cuda):
+        owner = perf.capture()
+
         def move_blocks(bidx_to_cpu, block_to_cpu, bidx_to_cuda, block_to_cuda):
             if self.debug:
                 start_time = time.perf_counter()
                 print(f"Move block {bidx_to_cpu} to CPU and block {bidx_to_cuda} to {'CUDA' if self.cuda_available else 'device'}")
 
-            self.swap_weight_devices(block_to_cpu, block_to_cuda)
+            self.swap_weight_devices(block_to_cpu, block_to_cuda, owner, bidx_to_cuda)
 
             if self.debug:
                 print(f"Moved blocks {bidx_to_cpu} and {bidx_to_cuda} in {time.perf_counter() - start_time:.2f}s")
@@ -168,7 +173,9 @@ class Offloader:
             start_time = time.perf_counter()
 
         future = self.futures.pop(block_idx)
+        started = perf.wait_start()
         _, bidx_to_cuda = future.result()
+        perf.wait_end(started, block_idx)
 
         assert block_idx == bidx_to_cuda, f"Block index mismatch: {block_idx} != {bidx_to_cuda}"
 

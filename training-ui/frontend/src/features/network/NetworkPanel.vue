@@ -10,6 +10,8 @@ import { argumentValue, replaceArgument, section } from '../training/rules'
 import Arg from './NetworkArgument.vue'
 import LayerRankEditor from './LayerRankEditor.vue'
 import KreaLayerEditor from './KreaLayerEditor.vue'
+import KreaResumeTree from './KreaResumeTree.vue'
+import type { ResumeOption } from './resume-tree'
 import { adapterDrafts, resumeDrafts } from './drafts'
 
 const store = useEditorStore()
@@ -24,7 +26,6 @@ const resumeMode = computed({
   set: value => { n.value.resume_mode = value },
 })
 const weightsResume = computed(() => krea.value && resumeMode.value === 'weights')
-type ResumeOption = { name: string, file: string, epoch: number, steps: number, state: string | null }
 const choices = ref<ResumeOption[]>([])
 const refreshKey = ref(0)
 const loadingChoices = ref(false)
@@ -47,15 +48,11 @@ watch([krea, () => store.name, () => store.running, refreshKey], async ([enabled
     if (!request.signal.aborted) loadingChoices.value = false
   }
 }, { immediate: true })
-function chooseResume(event: Event) {
-  const file = (event.target as HTMLSelectElement).value
-  const item = choices.value.find(row => row.file === file)
+function chooseResume(item: ResumeOption | null) {
   if (!item) {
-    if (!file) {
-      delete n.value.resume
-      resumeDrafts.delete(n.value)
-      resumeMode.value = 'full'
-    }
+    delete n.value.resume
+    resumeDrafts.delete(n.value)
+    resumeMode.value = 'full'
     return
   }
   n.value.resume = item.state || item.file
@@ -551,25 +548,20 @@ function setAlphaRatio(ratio: number) {
               <Field v-if="!krea" :object="n" field="resume" label="Resume State Folder" :disabled="!!n.auto_resume_last_state" help="恢复 optimizer、scheduler 与训练步数；启用自动恢复时忽略手动目录。" />
               <template v-if="krea">
                 <div v-if="!n.auto_resume_last_state" class="grid min-w-0 gap-2 text-sm">
-                  <div class="flex items-center justify-between">
-                    <label for="krea-resume-source">续训起点</label>
-                    <button type="button" class="text-primary" :disabled="loadingChoices" @click="refreshKey++">刷新列表</button>
-                  </div>
-                  <select id="krea-resume-source" class="w-full min-w-0 rounded border bg-background p-2"
-                    :value="chosen?.file || n.resume || ''" :disabled="store.locked || loadingChoices" @change="chooseResume">
-                    <option value="">不续训</option>
-                    <option v-if="n.resume && !chosen" :value="n.resume">当前路径 · {{ n.resume }}</option>
-                    <option v-for="row in choices" :key="row.file" :value="row.file">
-                      第 {{ row.epoch }} 轮 · {{ row.steps }} 步 · {{ row.state ? '完整状态' : '仅权重' }} · {{ row.name }}
-                    </option>
-                  </select>
-                  <p v-if="loadingChoices">正在检查训练状态…</p>
-                  <p v-else-if="loadError" role="alert">无法读取续训列表，请刷新或手动指定路径。</p>
-                  <p v-else-if="chosen" class="text-muted-foreground">
+                  <KreaResumeTree
+                    :choices="choices"
+                    :selected-file="chosen?.file || ''"
+                    :custom-path="!chosen && n.resume ? String(n.resume) : ''"
+                    :loading="loadingChoices"
+                    :load-error="loadError"
+                    :disabled="store.locked"
+                    @select="chooseResume"
+                    @refresh="refreshKey++"
+                  />
+                  <p v-if="!loadingChoices && !loadError && chosen" class="text-muted-foreground">
                     {{ chosen.state ? '检测到完整状态，也可以切换到仅权重续训。' : '未找到完整状态，仅可从模型权重续训。' }}
                     当前进度为第 {{ chosen.epoch }} 轮、累计 {{ chosen.steps }} 步。
                   </p>
-                  <p v-else-if="!choices.length" class="text-muted-foreground">当前任务没有可选的续训模型。</p>
                   <details>
                     <summary class="cursor-pointer text-muted-foreground">手动指定其他路径</summary>
                     <Field :object="n" field="resume" :label="weightsResume ? '权重文件或状态目录' : '完整状态目录'" />

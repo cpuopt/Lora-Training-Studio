@@ -13,6 +13,7 @@ const Krea2 = require('./shared/krea2');
 const kreaBackend = require('./lib/krea2-backend');
 const Moss = require('./shared/moss');
 const mossBackend = require('./lib/moss-backend');
+const { monitoring: performanceSettings } = require('./lib/perf/settings');
 const { tensorboardPath, tensorboardProxy, waitForTensorboard } = require('./lib/tensorboard-proxy');
 const { findAvailablePort } = require('./lib/ports');
 const http = require('http');
@@ -484,6 +485,7 @@ function buildTrainingConfig(jobName, jobPath) {
     const globalConfig = getGlobalConfig();
     const configPath = path.join(jobPath, 'config.toml');
     const jobConfig = TOML.parse(fs.readFileSync(configPath, 'utf8'));
+    delete jobConfig.performance_arguments;
     validateLayerArgs(jobConfig, globalConfig.model_paths?.dit_path);
 
     const outputDir = path.join(jobPath, 'output');
@@ -848,6 +850,7 @@ app.put('/api/jobs/:name', (req, res) => {
         }
         if (req.body.config) {
             const config = req.body.config;
+            if (arch === 'anima') performanceSettings(config, arch);
             if (!['krea2','moss_image'].includes(arch)) validateLayerArgs(config, getGlobalConfig().model_paths?.dit_path);
             const na = config.network_arguments;
             if (na) {
@@ -1273,15 +1276,16 @@ function buildShellScript(activatePath, envVars, command) {
     }
 }
 
-function spawnShell(script, cwd) {
+function spawnShell(script, cwd, extraEnv) {
+    const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
     if (isWindows) {
         return spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-            cwd,
+            cwd, env,
             stdio: ['pipe', 'pipe', 'pipe']
         });
     } else {
         return spawn('bash', ['-c', script], {
-            cwd,
+            cwd, env,
             stdio: ['pipe', 'pipe', 'pipe'],
             detached: true
         });
@@ -1729,12 +1733,14 @@ function startMossPipeline(jobName, jobPath, prepared, type) {
     fs.mkdirSync(logsDir, { recursive: true });
     const stream = fs.createWriteStream(path.join(logsDir, `moss_${Date.now()}.log`));
     stream.on('error', err => console.error('MOSS log:', err.message));
+    const monitoring = perfMonitor.start(jobName, type, prepared);
     const job = mossBackend.pipeline(prepared, {
         onLog: text => { job.logBuffer.push(text); if (job.logBuffer.length > 5000) job.logBuffer.shift(); stream.write(text); broadcastLog(jobName, text); },
         onPhase: phase => {
             if (!['completed', 'failed', 'stopped'].includes(phase)) broadcastStatus(jobName, 'running');
         },
         onDone: (outcome, error) => {
+            perfMonitor.finish(monitoring, outcome);
             stream.end();
             kreaOutcomes.set(jobName, outcome);
             if (type === 'training') void finishTrainingJob(jobName, job, outcome === 'failed' ? error?.message : null);
@@ -1937,7 +1943,15 @@ function startTrainingJob(jobName) {
     console.log(trainScript);
     console.log("----------------------------------------------\n");
 
-    const proc = spawnShell(trainScript, ROOT_DIR);
+    const prepared = { gpuIds: currentGpuIds, perf: jobArch.id === 'anima' && performanceSettings(rawJob, 'anima') };
+    const monitoring = perfMonitor.start(jobName, 'training', prepared);
+    let proc;
+    try {
+        proc = spawnShell(trainScript, ROOT_DIR, prepared.perfEnv);
+    } catch (error) {
+        perfMonitor.finish(monitoring, 'failed');
+        throw error;
+    }
 
     const logBuffer = [];
     const MAX_LOG_LINES = 5000;
@@ -1978,6 +1992,7 @@ function startTrainingJob(jobName) {
     // Node emits close after a spawn error as well as after a normal exit.
     proc.once('close', (code, signal) => {
         const outcome = job.stopPending ? 'stopped' : code === 0 ? 'completed' : 'failed';
+        perfMonitor.finish(monitoring, outcome);
         const exit = signal ? `signal: ${signal}` : `exit code: ${code}`;
         appendLog(`\n--- Training ${outcome} (${exit}) ---\n`);
         logStream.end();

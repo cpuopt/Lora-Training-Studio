@@ -123,6 +123,18 @@ const perfMeta = computed(() => {
 
 const timestepMethod = computed(() => String(krea.value ? (model.value.timestep_sampling ?? 'krea2_shift') : (model.value.timestep_sample_method ?? 'logit_normal')))
 const flowShift = computed(() => Number(model.value.discrete_flow_shift ?? (krea.value ? 2.5 : 3)))
+const TIMESTEP_NOTES: Record<string, string> = {
+  krea2_shift: '基于 Logit-Normal 并按当前图分辨率动态计算 Flow Shift，与 Krea 2 推理调度对齐（推荐）。',
+  shift: '基于 Logit-Normal，叠加下方 Flow Shift 指定的固定偏移（>1 偏向高噪声）。',
+  sigmoid: '标准对数正态分布 sigmoid(randn)，不额外偏移，样本集中在中等噪声区间（t ≈ 0.5）。',
+  logit_normal: '对数正态分布，样本集中在中等噪声区间（t ≈ 0.5），随后应用下方 Flow Shift。',
+  uniform: '在 [0, 1] 区间均匀随机抽样，高低噪声阶段机会均等。',
+  sigma: '按噪声调度器的离散 sigma 表与 weighting_scheme 密度采样（Krea 2 通常优先用 krea2_shift）。',
+}
+const timestepOptions = computed(() => (krea.value ? Krea2.TIMESTEPS : ['logit_normal', 'uniform']).map((value: string) => (
+  value === 'sigmoid' ? { value, label: 'sigmoid(logit_normal)' } : { value, label: value }
+)))
+const timestepHelp = computed(() => TIMESTEP_NOTES[timestepMethod.value] ?? '')
 
 function focusField(field: string) {
   const host = rootEl.value
@@ -268,6 +280,7 @@ function focusField(field: string) {
             </div>
             <Field :object="model" field="vram_guard_max_percent" label="显存上限 (%)" type="number" :min="25" :max="98" :step="1" :fallback="92" :disabled="vramGuardMode === 'off'" data-tt-field="vram_guard_max_percent" />
             <Field :object="model" field="vram_guard_reserve_mb" label="最低预留 (MiB)" type="number" :min="0" :max="8192" :step="64" :fallback="512" :disabled="vramGuardMode === 'off'" data-tt-field="vram_guard_reserve_mb" />
+            <Field :object="model" field="vram_guard_auto_block_swap" label="OOM 时自动增加 Blocks to Swap" type="boolean" :fallback="false" help="训练捕获 CUDA OOM 时自动将 Blocks to Swap +1，清理已累积梯度并从本轮梯度累积窗口起点重算；允许 Torch Compile 重编译，直至达到模型最大可交换层数。" data-tt-field="vram_guard_auto_block_swap" />
             <Field :object="model" field="cuda_alloc_max_split_size_mb" label="max_split_size_mb（实验）" type="number" :min="0" :max="4096" :step="32" :fallback="0" help="0 为关闭（默认仅启用 garbage_collection_threshold:0.8，仅作用于训练进程）；仅在确认存在严重显存碎片时尝试（如 128）。" data-tt-field="cuda_alloc_max_split_size_mb" />
           </div>
         </template>
@@ -284,7 +297,7 @@ function focusField(field: string) {
           <Field :object="krea ? model : t" field="vae_batch_size" label="VAE Cache Batch Size" type="number" :min="1" :max="32" :fallback="1" data-tt-field="vae_batch_size" />
           <Field v-if="!krea" :object="t" field="cache_text_encoder_outputs_to_disk" label="Cache Text Encoder Outputs to Disk" type="boolean" :fallback="true" data-tt-field="cache_text_encoder_outputs_to_disk" />
           <Field v-if="store.architecture === 'anima'" :object="t" field="cache_text_encoder_variants" label="按图片 / 轮次 / 重复次数缓存文本变体" type="boolean" data-tt-field="cache_text_encoder_variants" />
-          <Field :object="model" :field="krea ? 'timestep_sampling' : 'timestep_sample_method'" label="Timestep Sample Method" type="select" :options="krea ? Krea2.TIMESTEPS : ['logit_normal','uniform']" :fallback="krea ? 'krea2_shift' : 'logit_normal'" data-tt-field="timestep_sample_method" />
+          <Field :object="model" :field="krea ? 'timestep_sampling' : 'timestep_sample_method'" label="Timestep Sample Method" type="select" :options="timestepOptions" :fallback="krea ? 'krea2_shift' : 'logit_normal'" :help="timestepHelp" data-tt-field="timestep_sample_method" />
           <Field :object="model" field="discrete_flow_shift" label="Flow Shift" type="number" :step="0.1" :min="0" :fallback="krea ? 2.5 : 3" :disabled="krea && model.timestep_sampling === 'krea2_shift'" data-tt-field="discrete_flow_shift" />
         </div>
         <TimestepSparkline :method="timestepMethod" :shift="flowShift" />

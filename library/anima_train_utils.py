@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+from library.training_perf import perf
 import torch.nn.functional as F
 from safetensors.torch import save_file
 from accelerate import Accelerator, PartialState
@@ -597,6 +598,7 @@ def _sample_er_sde(
     result = x.to(dtype=torch.float32)
     integration_points = 200
 
+    perf.stage("denoise", total=len(working_sigmas) - 1)
     for index in tqdm(range(len(working_sigmas) - 1), desc="Sampling"):
         sigma = working_sigmas[index]
         sigma_next = working_sigmas[index + 1]
@@ -658,6 +660,7 @@ def _sample_er_sde(
                 result = result + alpha_end * step_noise * s_noise * variance.sqrt()
 
         old_denoised = denoised
+        perf.progress(index + 1)
 
     return result.to(dtype=x.dtype)
 
@@ -844,6 +847,7 @@ def do_sample(
                     flow_shift,
                 )
             else:
+                perf.stage("denoise", total=steps)
                 for i in tqdm(range(steps), desc="Sampling"):
                     sigma = sigmas[i]
                     model_output = predict_velocity(x, sigma)
@@ -855,6 +859,7 @@ def do_sample(
                         x = x + 0.5 * (model_output + next_output) * dt
                     else:
                         x = x + model_output * dt
+                    perf.progress(i + 1)
 
     finally:
         if use_parallel_cfg:
@@ -946,6 +951,7 @@ def sample_images(
     if text_encoder is not None:
         text_encoder = accelerator.unwrap_model(text_encoder)
 
+    perf.stage("preview")
     prompts = train_util.load_prompts(args.sample_prompts)
     save_dir = os.path.join(args.output_dir, "sample")
     os.makedirs(save_dir, exist_ok=True)
@@ -1243,6 +1249,7 @@ def _sample_image_inference(
         trace_mark(args, "sample.vae_upload.before")
         vae.to(accelerator.device)
         trace_mark(args, "sample.vae_upload.after")
+        perf.stage("vae")
         decoded = vae.decode(latents.to(accelerator.device, dtype=next(vae.parameters()).dtype), vae_scale)
         trace_mark(args, "sample.vae_decode.after")
     finally:
@@ -1287,7 +1294,9 @@ def _sample_image_inference(
         rank_suffix = f"_gpu{rank}" if accelerator.num_processes > 1 else ""
         i = prompt_dict.get("enum", 0)
         img_filename = f"{'' if args.output_name is None else args.output_name + '_'}{num_suffix}_{i:02d}_{ts_str}{seed_suffix}{rank_suffix}.png"
+        perf.stage("write")
         image.save(os.path.join(save_dir, img_filename), pnginfo=png_info)
+        perf.stage("idle")
 
         # Log to wandb if enabled (main process only to avoid duplicate logging)
         if accelerator.is_main_process and "wandb" in [tracker.name for tracker in accelerator.trackers]:

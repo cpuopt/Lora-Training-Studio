@@ -19,7 +19,7 @@
     'network_weights', 'resume', 'auto_resume_last_state', 'resume_mode', 'resume_branch'];
   const MODEL_KEYS = ['timestep_sampling', 'discrete_flow_shift', 'weighting_scheme', 'vae_batch_size', 'text_encoder_batch_size',
     'preview_base', 'turbo_preview_steps', 'perf_mode', 'perf_start_step',
-    'vram_guard_mode', 'vram_guard_max_percent', 'vram_guard_reserve_mb', 'cuda_alloc_max_split_size_mb'];
+    'vram_guard_mode', 'vram_guard_max_percent', 'vram_guard_reserve_mb', 'vram_guard_auto_block_swap', 'cuda_alloc_max_split_size_mb'];
   const ARG_KEYS = ['rank_dropout', 'module_dropout', 'loraplus_lr_ratio', 'include_patterns', 'exclude_patterns', 'verbose'];
   const LOKR_ARG_KEYS = ['rank_dropout', 'module_dropout', 'factor', 'full_matrix', 'include_patterns', 'exclude_patterns', 'verbose'];
   const OPTIMIZERS = ['AdamW', 'AdamW8bit', 'Adafactor'];
@@ -118,6 +118,9 @@
     if (!VRAM_GUARD_MODES.includes(k.vram_guard_mode ?? 'auto')) throw Error('Invalid VRAM guard mode');
     if (k.vram_guard_max_percent !== undefined) number(k.vram_guard_max_percent, 'vram_guard_max_percent', 25, 98, true);
     if (k.vram_guard_reserve_mb !== undefined) number(k.vram_guard_reserve_mb, 'vram_guard_reserve_mb', 0, 8192, true);
+    if (k.vram_guard_auto_block_swap !== undefined && typeof k.vram_guard_auto_block_swap !== 'boolean') {
+      throw Error('vram_guard_auto_block_swap: expected boolean');
+    }
     if (k.cuda_alloc_max_split_size_mb !== undefined && k.cuda_alloc_max_split_size_mb !== 0) {
       number(k.cuda_alloc_max_split_size_mb, 'cuda_alloc_max_split_size_mb', 32, 4096, true);
     }

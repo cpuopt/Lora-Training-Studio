@@ -1,4 +1,4 @@
-"""Optional Krea telemetry. No torch import, device sync or tensors on the I/O thread."""
+"""Shared trainer telemetry. No torch import, device sync or tensors on the I/O thread."""
 import atexit
 import json
 import os
@@ -159,6 +159,7 @@ class Recorder:
             self.step, self.epoch = step, epoch
             self.clock = time.perf_counter()
             self.host = defaultdict(float)
+            self.host_blocks = []
             self.stage_name = None
             self.events = []
             self.detail = self.mode == "detail" and step >= self.detail_start
@@ -182,6 +183,16 @@ class Recorder:
             index += 1
 
     @safe
+    def reset_for_retry(self):
+        """Discard partial timing/events for the current step before replaying an OOM-recovered window."""
+        self.current = None
+        self.events = []
+        self.host = defaultdict(float)
+        self.host_blocks = []
+        self.stage_name = None
+        self.micro = 0
+
+    @safe
     def finish(self, skipped):
         if self.clock is None:
             return
@@ -197,7 +208,8 @@ class Recorder:
         self.emit("step", epoch=self.epoch, micro=self.micro, skipped=skipped, bucket=shape,
                   textTokens=getattr(self, "tokens", None), cold=self.completed <= 5 or shape not in self.shapes,
                   wallMs=elapsed, cadenceMs=(now - self.last_end)*1000 if self.last_end else None,
-                  hostMs=dict(self.host), pending=bool(self.events))
+                  hostMs=dict(self.host), pending=bool(self.events),
+                  **({"hostBlocks": self.host_blocks} if self.host_blocks else {}))
         self.shapes.add(shape)
         self.micro = 0
         self.last_end = now

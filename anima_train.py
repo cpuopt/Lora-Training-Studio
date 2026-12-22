@@ -14,6 +14,7 @@ import toml
 from tqdm import tqdm
 
 import torch
+from library.training_perf import perf
 from library import utils
 from library.device_utils import init_ipex, clean_memory_on_device
 
@@ -174,6 +175,7 @@ class AnimaTrainer:
     # ------------------------------------------------------------------
 
     def train(self, args):
+        perf.start(torch.cuda, scale=8)
         setup_logging(args, reset=True)
         if args.use_muon:
             if args.deepspeed or getattr(args, "use_fsdp", False) or args.blockwise_fused_optimizers or args.fused_backward_pass:
@@ -423,7 +425,9 @@ class AnimaTrainer:
             strategy_base.TextEncoderOutputsCachingStrategy.set_strategy(text_encoder_caching_strategy)
 
             with accelerator.autocast():
+                perf.stage("cache_text")
                 train_dataset_group.new_cache_text_encoder_outputs([qwen3_text_encoder], accelerator)
+                perf.stage("init")
 
             # cache sample prompt embeddings
             if args.sample_prompts is not None:
@@ -472,6 +476,7 @@ class AnimaTrainer:
             vae.requires_grad_(False)
             vae.eval()
 
+            perf.stage("cache_latents")
             train_dataset_group.new_cache_latents(vae, accelerator)
 
             for _pds in _phase_dataset_groups:
@@ -829,6 +834,8 @@ class AnimaTrainer:
         accelerator.print(tr("optimization_steps", count=args.max_train_steps))
 
         global_step = initial_step
+        perf.offset = initial_step
+        perf.stage("training")
 
         progress_bar = tqdm(
             range(args.max_train_steps),
@@ -918,7 +925,10 @@ class AnimaTrainer:
             for m in training_models:
                 m.train()
 
-            for step, batch in enumerate(train_dataloader):
+            batches = enumerate(train_dataloader)
+            if perf.recorder:
+                batches = perf.batches(batches, epoch, len(train_dataloader))
+            for step, batch in batches:
                 current_step.value = global_step
 
                 # Resolution schedule: override batch from the appropriate phase DataLoader.
@@ -1011,6 +1021,7 @@ class AnimaTrainer:
                     )
 
                     # DiT forward (LLM adapter runs inside forward for DDP gradient sync)
+                    perf.forward(latents, prompt_embeds)
                     if is_swapping_blocks:
                         accelerator.unwrap_model(dit).prepare_block_swap_before_forward()
 
@@ -1026,6 +1037,7 @@ class AnimaTrainer:
                         )
 
                     # Compute loss (rectified flow: target = noise - latents)
+                    perf.stage("loss")
                     target = noise - latents
 
                     # Weighting
@@ -1050,7 +1062,9 @@ class AnimaTrainer:
                     loss = loss.mean()
 
                     profiler.on_fwd_done()
+                    perf.stage("backward")
                     accelerator.backward(loss)
+                    perf.stage("optimizer")
                     profiler.on_bwd_done()
                     self.sync_gradients(dit)
                     profiler.on_comm_done()
@@ -1089,6 +1103,7 @@ class AnimaTrainer:
 
                 # Checks if the accelerator has performed an optimization step
                 if accelerator.sync_gradients:
+                    perf.finish(accelerator)
                     progress_bar.update(1)
                     global_step += 1
 
@@ -1104,6 +1119,7 @@ class AnimaTrainer:
                         accelerator.wait_for_everyone()
                         self.before_save(dit)
                         if accelerator.is_main_process:
+                            perf.stage("save")
                             anima_train_utils.save_anima_model_on_epoch_end_or_stepwise(
                                 args,
                                 False,
@@ -1144,6 +1160,7 @@ class AnimaTrainer:
             if args.save_every_n_epochs is not None:
                 self.before_save(dit)
                 if accelerator.is_main_process:
+                    perf.stage("save")
                     anima_train_utils.save_anima_model_on_epoch_end_or_stepwise(
                         args,
                         True,
@@ -1166,9 +1183,11 @@ class AnimaTrainer:
         self.on_train_end(dit)
         is_main_process = accelerator.is_main_process
         if args.save_state or args.save_state_on_train_end:
+            perf.stage("save_state")
             train_util.save_state_on_train_end(args, accelerator)
 
         if is_main_process and train_dit:
+            perf.stage("save")
             anima_train_utils.save_anima_model_on_train_end(
                 args,
                 accelerator,

@@ -13,8 +13,8 @@ model dependencies. Log in to the UI locally or remotely, then use Global Settin
 Environment Management. Remote and cross-origin environment-management calls are
 intentionally rejected.
 
-Model-only CLI compatibility entries remain `setup_anima_lumina`, `setup_krea2`,
-and `setup_moss` (`.bat` / `.sh`). The entrypoints locate the configured main Python through the Node.js dispatcher,
+Model-only CLI compatibility entries live under `scripts/setup/` (`setup_anima_lumina`, `setup_krea2`,
+and `setup_moss`, `.bat` / `.sh`). The entrypoints locate the configured main Python through the Node.js dispatcher,
 so uv-managed Python does not need to be installed on PATH. They invoke the same installer as the UI. Krea retains its
 `--cuda cu124|cu128|cu130|cu132` profiles. Other backends use cu128.
 

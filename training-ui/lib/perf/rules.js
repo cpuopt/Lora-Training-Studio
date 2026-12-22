@@ -88,6 +88,23 @@ class Rules {
       if (e.oomDelta > 0) set('R07',true,'检测到 GPU 分配失败');
     }
     if (e.type === 'oom') set('R07',true,'日志报告 CUDA OOM');
+    if (e.type === 'block_swap_adjust') {
+      this.steps = [];
+      this.buckets.clear();
+      this.lastSlow = false;
+      set('R02', false, 'Blocks to Swap 已调整，重建耗时基线');
+      set('R07', false, `已自动调整 Blocks to Swap (${e.fromBlocks} → ${e.toBlocks}) 并重试`);
+      alerts.push({
+        type: 'alert',
+        code: 'SWAP',
+        on: false,
+        reason: `OOM 自动调整 Blocks to Swap (${e.fromBlocks} → ${e.toBlocks}${e.maxBlocks != null ? ` / 上限 ${e.maxBlocks}` : ''}${e.bucket ? ` · ${e.bucket}` : ''})`,
+        tsMs: now,
+        since: now,
+        step: this.step,
+        phase: this.stage,
+      });
+    }
     if (e.type === 'gpu' && this.samples.get(e.measuredStep) && e.waits) {
       const ratio = ((e.gpuMs.wait_fwd || 0)+(e.gpuMs.wait_bwd || 0))/this.samples.get(e.measuredStep);
       push(this.swap,ratio,5);

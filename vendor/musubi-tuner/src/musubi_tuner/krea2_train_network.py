@@ -225,6 +225,7 @@ class Krea2NetworkTrainer(NetworkTrainer):
         args = argparse.Namespace(**vars(args))
         self.resume_epoch_offset = self.resume_step_offset = 0
         self._resume_weights = None
+        self._resume_lineage = {}
         weights_only = getattr(args, "resume_mode", "full") == "weights"
         if weights_only and (not args.resume or args.resume_from_huggingface or args.network_weights):
             raise ValueError("仅权重续训需要一个本地续训来源，不能同时指定 network_weights。")
@@ -242,6 +243,14 @@ class Krea2NetworkTrainer(NetworkTrainer):
                     metadata = f.metadata() or {}
                 self.resume_epoch_offset = int(metadata.get("ss_epoch", 0))
                 self.resume_step_offset = int(metadata.get("ss_steps", 0))
+                self._resume_lineage = {
+                    "krea2_parent_checkpoint": checkpoint.name,
+                    "krea2_resume_mode": "weights" if weights_only else "full",
+                }
+                if metadata.get("sshs_model_hash"):
+                    self._resume_lineage["krea2_parent_hash"] = str(metadata["sshs_model_hash"])
+                if metadata.get("ss_output_name"):
+                    self._resume_lineage["krea2_parent_output_name"] = str(metadata["ss_output_name"])
             if weights_only:
                 if not {"ss_epoch", "ss_steps"} <= metadata.keys() or min(self.resume_epoch_offset, self.resume_step_offset) < 0:
                     raise ValueError(f"仅权重续训需要包含 ss_epoch 和 ss_steps 的检查点：{checkpoint}")
@@ -275,9 +284,16 @@ class Krea2NetworkTrainer(NetworkTrainer):
             return False
         return super().resume_from_local_or_hf_if_specified(accelerator, args)
 
+    def extra_metadata(self, args):
+        meta = dict(super().extra_metadata(args) or {})
+        if getattr(self, "_resume_lineage", None):
+            meta.update(self._resume_lineage)
+        return meta
+
     def __init__(self):
         super().__init__()
         self._resume_weights = None
+        self._resume_lineage = {}
         self.vae_frame_stride = 1  # single image
         # M1 (resident) weight stashes for RAW-train / Turbo-sample. Both None when unused or
         # in M2 (per-validation streaming) mode; built lazily on the first sample step.
@@ -806,6 +822,63 @@ class Krea2NetworkTrainer(NetworkTrainer):
         disable_linear = self.blocks_to_swap > 0 or args.convrot_int8
         return model_utils.compile_transformer(args, model, [model.blocks], disable_linear=disable_linear)
 
+    def is_auto_block_swap_enabled(self, args) -> bool:
+        return bool(getattr(args, "vram_guard_auto_block_swap", False) or os.environ.get("K2_VRAM_GUARD_AUTO_BLOCK_SWAP") == "1")
+
+    def try_increase_block_swap_on_oom(self, args, accelerator, transformer, epoch_num: int, exc: BaseException):
+        from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+
+        model = accelerator.unwrap_model(transformer)
+        if not hasattr(model, "reconfigure_block_swap") or not hasattr(model, "max_blocks_to_swap"):
+            return None
+        current = int(getattr(model, "blocks_to_swap", 0) or 0)
+        max_blocks = int(model.max_blocks_to_swap())
+        if current >= max_blocks:
+            logger.error(
+                "VRAM guard: CUDA OOM occurred but blocks_to_swap is already at maximum (%d/%d); cannot increase further.",
+                current,
+                max_blocks,
+            )
+            return None
+
+        new_blocks = current + 1
+        logger.warning(
+            "VRAM guard: CUDA OOM detected; automatically increasing blocks_to_swap %d -> %d (max %d) and retrying accumulation window.",
+            current,
+            new_blocks,
+            max_blocks,
+        )
+        # Allow torch.compile recompilation when block residency changes; if transitioning from 0 -> 1
+        # with compile enabled, disable Linear compile inside blocks before reconfiguring.
+        if getattr(args, "compile", False):
+            if current == 0:
+                for block in model.blocks:
+                    target_block = getattr(block, "_orig_mod", block)
+                    model_utils.disable_linear_from_compile(target_block)
+            try:
+                torch._dynamo.reset()
+            except Exception:
+                pass
+
+        config = BlockSwapConfig.from_args(args, accelerator.device, supports_backward=True)
+        model.reconfigure_block_swap(new_blocks, config)
+        self.blocks_to_swap = new_blocks
+        args.blocks_to_swap = new_blocks
+        _empty_host_cache()
+        clean_memory_on_device(accelerator.device)
+
+        if perf.enabled:
+            perf.emit(
+                "block_swap_adjust",
+                fromBlocks=current,
+                toBlocks=new_blocks,
+                maxBlocks=max_blocks,
+                epoch=epoch_num,
+                bucket=getattr(perf, "bucket", ""),
+                reason="oom",
+            )
+        return (current, new_blocks)
+
     def scale_shift_latents(self, latents):
         # K2 latents are already normalized by the Qwen-Image VAE caching ((raw-mean)/std).
         return latents
@@ -954,6 +1027,11 @@ def krea2_setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         type=float,
         default=1.0,
         help="Multiplier for the Turbo LoRA's delta.",
+    )
+    parser.add_argument(
+        "--vram_guard_auto_block_swap",
+        action="store_true",
+        help="Automatically increase --blocks_to_swap by 1 and retry the current accumulation window on CUDA OOM.",
     )
     return parser
 

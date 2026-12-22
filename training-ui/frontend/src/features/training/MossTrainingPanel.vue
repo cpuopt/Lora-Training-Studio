@@ -53,6 +53,17 @@ function focusField(field: string) {
   target.classList.add('tt-field-flash')
   window.setTimeout(() => target.classList.remove('tt-field-flash'), 1200)
 }
+const mossTimestepNotes: Record<string, string> = {
+  shift: '基于 Logit-Normal，叠加下方 Training Flow Shift 固定偏移（>1 偏向高噪声）。',
+  flux_shift: '基于 Logit-Normal，并按图像分辨率动态计算 Flux 风格 Flow Shift。',
+  sigmoid: '标准对数正态分布 sigmoid(randn)，不额外偏移，样本集中在中等噪声区间（t ≈ 0.5）。',
+  uniform: '在 [0, 1] 区间均匀随机抽样，高低噪声阶段机会均等。',
+  sigma: '按噪声调度器的离散 sigma 表与 Loss Weighting 对应的密度路径采样。',
+}
+const mossTimestepOptions = Moss.TIMESTEPS.map((value: string) => (
+  value === 'sigmoid' ? { value, label: 'sigmoid(logit_normal)' } : { value, label: value }
+))
+const mossTimestepHelp = computed(() => mossTimestepNotes[String(m.value.timestep_sampling ?? 'shift')] ?? '')
 </script>
 
 <template>
@@ -104,7 +115,7 @@ function focusField(field: string) {
           <span class="tt-col-meta">shift {{ m.discrete_flow_shift ?? 3 }}</span>
         </div>
         <div class="tt-fields">
-          <Field :object="m" field="timestep_sampling" label="Timestep Sampling" type="select" :options="Moss.TIMESTEPS" data-tt-field="timestep_sampling" />
+          <Field :object="m" field="timestep_sampling" label="Timestep Sampling" type="select" :options="mossTimestepOptions" :help="mossTimestepHelp" data-tt-field="timestep_sampling" />
           <Field :object="m" field="discrete_flow_shift" label="Training Flow Shift" type="number" step="any" :min="0.01" data-tt-field="discrete_flow_shift" />
           <Field :object="m" field="weighting_scheme" label="Loss Weighting" type="select" :options="['uniform','none','sigma_sqrt','cosmap']" data-tt-field="weighting_scheme" />
           <Field :object="m" field="moss_max_token_length" label="Max Token Length" type="number" :min="1" :max="4096" data-tt-field="moss_max_token_length" />
