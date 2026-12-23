@@ -313,7 +313,7 @@ onBeforeUnmount(() => {
         </span>
       </footer>
     </aside>
-    <main :class="{ 'tensorboard-main': activeTab === 'tensorboard' }">
+    <main :class="{ 'tensorboard-main': activeTab === 'tensorboard', 'settings-main': activeTab === 'settings' }">
       <header class="toolbar">
         <div class="title"><span class="eyebrow">TRAINING WORKSPACE</span><h1>{{ activeTab === 'settings' ? '全局设置' : store.name || '工作台' }}<span v-if="store.dirty" class="dirty-dot" title="有未保存修改">●</span></h1><span v-if="store.name" class="muted">{{ store.architecture }} · {{ running ? store.phase || '运行中' : store.queued ? '排队中' : '就绪' }}</span></div>
         <div v-if="store.name" class="toolbar-actions">
@@ -329,7 +329,7 @@ onBeforeUnmount(() => {
       <div v-if="accessExpired" class="banner error" role="alert">登录已失效或服务已重启，未保存的编辑仍保留。<a href="/login" target="_blank" rel="noopener">在新标签页重新登录</a><button @click="accessExpired = false">关闭提示</button></div>
       <div v-if="store.notice" class="banner notice" role="status">{{ store.notice }}</div>
       <nav class="tabs" aria-label="配置页面"><button v-for="item in TAB_ITEMS" :key="item.id" :class="{ active: activeTab === item.id }" :disabled="item.requiresJob && !store.name" @click="selectTab(item.id)">{{ item.label }}</button></nav>
-      <div class="workspace" :class="{'samples-workspace':activeTab === 'samples','console-workspace':activeTab === 'console','tensorboard-workspace':activeTab === 'tensorboard'}">
+      <div class="workspace" :class="{'samples-workspace':activeTab === 'samples','console-workspace':activeTab === 'console','tensorboard-workspace':activeTab === 'tensorboard','settings-workspace':activeTab === 'settings'}">
         <p v-if="store.loading || (routeJob && !store.name)" role="status" class="muted">正在读取任务…</p>
         <section v-else-if="route.name === 'home'" class="welcome"><div class="welcome-mark">A</div><h2>开始一次新的训练</h2><p>选择已有任务，或在左侧创建 Anima / Krea 2 / MOSS 任务。</p><button class="button" @click="selectTab('settings')">配置模型与运行环境</button></section>
         <template v-else>

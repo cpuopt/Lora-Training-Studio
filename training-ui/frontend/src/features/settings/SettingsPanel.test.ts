@@ -54,3 +54,37 @@ it('confirms reset, warns about unsaved edits, and reloads the same job only aft
   expect(state.api).toHaveBeenCalledWith('/api/jobs/example/reset-config',{method:'POST'})
   expect(state.store.selectJob).toHaveBeenCalledWith('example');wrapper.unmount()
 })
+
+it('orders settings chronologically starting with environment setup, supports search filter and history nav',async()=>{
+  state.store.registry.architectures.anima={display_name:'Anima',global_paths:{dit_path:{label:'DiT Model Path'}}}
+  const wrapper=mount(SettingsPanel);await flushPromises()
+
+  // Default landing node is Stage 1: 环境准备 / 运行环境管理
+  const breadcrumb=wrapper.find('nav[aria-label="breadcrumb"]')
+  expect(breadcrumb.text()).toContain('环境准备')
+  expect(breadcrumb.text()).toContain('运行环境管理')
+
+  // Chronological group ordering: 环境准备 -> 模型路径 -> 图像标注 -> 训练与评测 -> 外观与系统
+  const treeText=wrapper.find('aside[aria-label="全局设置导航树"]').text()
+  const positions=['环境准备','模型路径','图像标注','训练与评测','外观与系统'].map(title=>treeText.indexOf(title))
+  expect(positions.every(p=>p>=0)).toBe(true)
+  expect(positions).toEqual([...positions].sort((a,b)=>a-b))
+
+  // Click Anima node -> breadcrumb updates & scope switches to global save
+  await wrapper.findAll('aside[aria-label="全局设置导航树"] button').find(b=>b.text().includes('Anima'))!.trigger('click')
+  expect(wrapper.find('nav[aria-label="breadcrumb"]').text()).toContain('模型路径')
+  expect(wrapper.find('nav[aria-label="breadcrumb"]').text()).toContain('Anima')
+
+  // History back returns to 运行环境管理, forward returns to Anima
+  await wrapper.get('button[aria-label="上一个设置项"]').trigger('click')
+  expect(wrapper.find('nav[aria-label="breadcrumb"]').text()).toContain('运行环境管理')
+  await wrapper.get('button[aria-label="下一个设置项"]').trigger('click')
+  expect(wrapper.find('nav[aria-label="breadcrumb"]').text()).toContain('Anima')
+
+  // Search filters tree items by keyword (e.g. GEMM -> GPU 性能测试)
+  const searchInput=wrapper.get('aside[aria-label="全局设置导航树"] input[aria-label="搜索设置项"]')
+  await searchInput.setValue('GEMM')
+  expect(wrapper.find('aside[aria-label="全局设置导航树"]').text()).toContain('GPU 性能测试')
+  expect(wrapper.find('aside[aria-label="全局设置导航树"]').text()).not.toContain('局域网访问')
+  wrapper.unmount()
+})
