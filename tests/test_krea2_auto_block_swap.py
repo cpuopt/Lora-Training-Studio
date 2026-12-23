@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import random
 import sys
@@ -14,6 +15,9 @@ import torch.nn as nn
 sys.modules["triton"] = None
 sys.modules["triton.language"] = None
 
+from accelerate import Accelerator
+from torch.utils.data import DataLoader
+
 from musubi_tuner.krea2_train_network import Krea2NetworkTrainer
 from musubi_tuner.training.perf_recorder import perf
 
@@ -21,7 +25,20 @@ from musubi_tuner.training.perf_recorder import perf
 class DummyGradientState:
     def __init__(self):
         self.sync_gradients = True
-        self.end_of_dataloader = False
+        self.active_dataloader = None
+
+    @property
+    def end_of_dataloader(self):
+        return self.active_dataloader is not None and self.active_dataloader.end_of_dataloader
+
+
+class DummyDataLoader(list):
+    end_of_dataloader = False
+
+    def __iter__(self):
+        for index, batch in enumerate(super().__iter__()):
+            self.end_of_dataloader = index == len(self) - 1
+            yield batch
 
 
 class DummyAccelerator:
@@ -41,7 +58,7 @@ class DummyAccelerator:
 
     @contextmanager
     def accumulate(self, _model):
-        self.step += 1
+        self.step = 0 if self.gradient_state.end_of_dataloader else self.step + 1
         self.gradient_state.sync_gradients = (self.step % self.gradient_accumulation_steps == 0)
         yield
 
@@ -207,9 +224,11 @@ class TestableKrea2Trainer(Krea2NetworkTrainer):
         self.fail_on_calls = set(fail_on_calls or [])
         self.call_count = 0
         self.seen_noises = []
+        self.sync_history = []
 
     def process_batch(self, args, accelerator, transformer, network, batch, latents, noise, *rest):
         self.call_count += 1
+        self.sync_history.append(accelerator.sync_gradients)
         if self.call_count in self.fail_on_calls:
             raise torch.OutOfMemoryError("CUDA out of memory (simulated)")
         self.seen_noises.append(noise.clone())
@@ -224,18 +243,27 @@ class TestableKrea2Trainer(Krea2NetworkTrainer):
         return {}
 
 
-def _run_case(grad_accum, batches, fail_on_calls, auto_swap=True, blocks_to_swap=0):
+def _run_case(grad_accum, batches, fail_on_calls, auto_swap=True, blocks_to_swap=0, *, accelerator=None):
     random.seed(123)
     np.random.seed(123)
     torch.manual_seed(123)
 
     trainer = TestableKrea2Trainer(fail_on_calls=fail_on_calls)
     trainer.blocks_to_swap = blocks_to_swap
-    args = _make_args(grad_accum=grad_accum, auto_swap=auto_swap, blocks_to_swap=blocks_to_swap, max_steps=len(batches) // grad_accum)
-    acc = DummyAccelerator(grad_accum)
+    args = _make_args(
+        grad_accum=grad_accum, auto_swap=auto_swap, blocks_to_swap=blocks_to_swap, max_steps=math.ceil(len(batches) / grad_accum)
+    )
     net = DummyNetwork()
     tx = DummyTransformer(num_blocks=6, blocks_to_swap=blocks_to_swap)
-    opt = DummyAcceleratedOptimizer(torch.optim.SGD(net.parameters(), lr=0.1), acc)
+    opt = torch.optim.SGD(net.parameters(), lr=0.1)
+    if accelerator is not None:
+        acc = accelerator
+        net, opt, batches = acc.prepare(net, opt, DataLoader(batches, batch_size=1, shuffle=False))
+    else:
+        acc = DummyAccelerator(grad_accum)
+        batches = DummyDataLoader(batches)
+        acc.gradient_state.active_dataloader = batches
+        opt = DummyAcceleratedOptimizer(opt, acc)
     sched = DummyScheduler()
 
     trainer._run_training_loop(
@@ -293,6 +321,27 @@ def test_grad_accum_oom_replay_matches_clean_run_exactly():
     print("PASS: test_grad_accum_oom_replay_matches_clean_run_exactly")
 
 
+def test_last_batch_oom_replay_syncs_only_on_last_batch():
+    batches = [{"latents": torch.ones(3) * i} for i in range(3)]
+    ref_weight, *_ = _run_case(3, batches, set())
+    retry_weight, *_ = _run_case(3, batches, {3, 4})
+    torch.testing.assert_close(retry_weight, ref_weight, rtol=0, atol=0)
+
+
+def test_accelerate_oom_replay_in_partial_final_window_matches_clean_run():
+    # Windows [1, 2, 3] and [4, 5]. Only the prepared loader's end flag forces sync at 5.
+    batches = [{"latents": torch.full((3,), float(i))} for i in range(1, 6)]
+    accelerator = Accelerator(cpu=True, gradient_accumulation_steps=3)
+    ref_weight, _, _, clean = _run_case(3, batches, set(), accelerator=accelerator)
+    accelerator.free_memory()
+    retry_weight, tx, _, retry = _run_case(3, batches, {5}, accelerator=accelerator)
+
+    assert clean.sync_history == [False, False, True, False, True]
+    assert tx.reconfigure_calls == [1]
+    assert retry.sync_history == clean.sync_history + [False, True]
+    torch.testing.assert_close(retry_weight, ref_weight, rtol=0, atol=0)
+
+
 def test_oom_at_max_blocks_reraises():
     batches = [{"latents": torch.tensor([1.0, 2.0, 3.0])}]
     try:
@@ -315,6 +364,8 @@ def test_oom_when_disabled_reraises():
 
 if __name__ == "__main__":
     test_grad_accum_oom_replay_matches_clean_run_exactly()
+    test_last_batch_oom_replay_syncs_only_on_last_batch()
+    test_accelerate_oom_replay_in_partial_final_window_matches_clean_run()
     test_oom_at_max_blocks_reraises()
     test_oom_when_disabled_reraises()
     print("ALL PYTHON TESTS PASSED")

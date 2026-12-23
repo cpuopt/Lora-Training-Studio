@@ -1944,7 +1944,6 @@ class NetworkTrainer:
         accum_state = {
             "step": getattr(accelerator, "step", 0),
             "sync_gradients": getattr(grad_state, "sync_gradients", True) if grad_state is not None else True,
-            "end_of_dataloader": getattr(grad_state, "end_of_dataloader", False) if grad_state is not None else False,
         }
         loss_state = (list(loss_recorder.loss_list), loss_recorder.loss_total)
         pool_state = list(self.timestep_range_pool)
@@ -1960,11 +1959,8 @@ class NetworkTrainer:
         if hasattr(accelerator, "step"):
             accelerator.step = accum_state["step"]
         grad_state = getattr(accelerator, "gradient_state", None)
-        if grad_state is not None:
-            if hasattr(grad_state, "sync_gradients"):
-                grad_state.sync_gradients = accum_state["sync_gradients"]
-            if hasattr(grad_state, "end_of_dataloader"):
-                grad_state.end_of_dataloader = accum_state["end_of_dataloader"]
+        if hasattr(grad_state, "sync_gradients"):
+            grad_state.sync_gradients = accum_state["sync_gradients"]
         loss_recorder.loss_list = list(loss_state[0])
         loss_recorder.loss_total = loss_state[1]
         self.timestep_range_pool = list(pool_state)
@@ -2331,7 +2327,19 @@ class NetworkTrainer:
                             if replaying and perf.enabled:
                                 perf.start_micro(step_offset + 1 + perf.completed, epoch + 1 + epoch_offset)
                                 perf.stage("prepare")
-                            current_loss, loss_metrics, grad_metrics = _execute_micro_batch(cur_batch)
+                            # Accelerate reads the live loader's end flag even for cached batches.
+                            # Only the newest batch can be the last one in the loader.
+                            loader = None
+                            if replaying and replay_idx < len(accum_window) - 1:
+                                loader = getattr(accelerator.gradient_state, "active_dataloader", None)
+                            if loader is not None and loader.end_of_dataloader:
+                                loader.end_of_dataloader = False
+                                try:
+                                    current_loss, loss_metrics, grad_metrics = _execute_micro_batch(cur_batch)
+                                finally:
+                                    loader.end_of_dataloader = True
+                            else:
+                                current_loss, loss_metrics, grad_metrics = _execute_micro_batch(cur_batch)
                             loss_recorder.add(epoch=epoch, step=cur_step, loss=current_loss)
                         break
                     except (torch.OutOfMemoryError, RuntimeError) as exc:
